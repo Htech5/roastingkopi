@@ -1,5 +1,3 @@
-import { createHash, timingSafeEqual } from 'crypto';
-
 const headers = { 'Cache-Control': 'no-store' };
 const config = {
   key: process.env.FIREBASE_API_KEY,
@@ -8,16 +6,10 @@ const config = {
   password: process.env.FIREBASE_USER_PASSWORD,
 };
 const configured = Object.values(config).every(Boolean) && /^[^\s@]+@[^\s@]+$/.test(config.email);
-const controlPin = process.env.CONTROL_PIN;
 let session;
 let login;
 let runCommandQueue = Promise.resolve();
 let stopSentAt = 0;
-
-// Batas salah PIN: 5x salah, terkunci 5 menit (per alamat IP).
-const MAX_PIN_FAILURES = 5;
-const PIN_LOCK_MS = 5 * 60 * 1000;
-const pinFailures = new Map();
 
 function reply(body, status = 200) {
   return Response.json(body, { status, headers });
@@ -34,33 +26,6 @@ function sameOrigin(request) {
   } catch {
     return false;
   }
-}
-
-function clientId(request) {
-  return request.headers.get('x-forwarded-for')?.split(',')[0].trim() || 'unknown';
-}
-
-function pinLocked(id) {
-  const entry = pinFailures.get(id);
-  return !!entry && entry.until > Date.now();
-}
-
-function recordPinFailure(id) {
-  const entry = pinFailures.get(id) ?? { count: 0, until: 0 };
-  entry.count++;
-  if (entry.count >= MAX_PIN_FAILURES) {
-    entry.count = 0;
-    entry.until = Date.now() + PIN_LOCK_MS;
-  }
-  pinFailures.set(id, entry);
-}
-
-// Bandingkan PIN dengan waktu konstan.
-function pinMatches(input) {
-  if (!controlPin || typeof input !== 'string' || !input) return false;
-  const given = createHash('sha256').update(input).digest();
-  const expected = createHash('sha256').update(controlPin).digest();
-  return timingSafeEqual(given, expected);
 }
 
 async function signIn() {
@@ -179,19 +144,6 @@ export async function POST(request) {
   if (!sameOrigin(request)) {
     return reply({ error: 'Perintah hanya bisa dikirim dari halaman dashboard.' }, 403);
   }
-  if (!controlPin) {
-    return reply({ error: 'PIN kontrol belum diatur di server (CONTROL_PIN).' }, 503);
-  }
-  const id = clientId(request);
-  if (pinLocked(id)) {
-    return reply({ error: 'Terlalu banyak PIN salah. Coba lagi dalam 5 menit.' }, 429);
-  }
-  if (!pinMatches(request.headers.get('x-control-pin'))) {
-    recordPinFailure(id);
-    return reply({ error: 'PIN kontrol salah.' }, 401);
-  }
-  pinFailures.delete(id);
-
   if (!configured) return reply({ error: 'Konfigurasi Firebase belum tersedia.' }, 503);
   if (request.headers.get('content-type')?.split(';')[0] !== 'application/json') {
     return reply({ error: 'Format perintah harus JSON.' }, 415);
