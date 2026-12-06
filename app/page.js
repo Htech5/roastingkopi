@@ -10,8 +10,6 @@ const date = new Intl.DateTimeFormat('id-ID', { timeZone: 'Asia/Jakarta', day: '
 const time = timestamp => clock.format(new Date(timestamp)).replaceAll('.', ':');
 const format = (value, formatter = number) => Number.isFinite(value) ? formatter.format(value) : '—';
 
-const PIN_STORAGE_KEY = 'roasterControlPin';
-
 function formatCountdown(seconds) {
   const minutes = Math.floor(seconds / 60);
   return `${String(minutes).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
@@ -96,25 +94,8 @@ export default function Dashboard() {
   const [timerInput, setTimerInput] = useState(null);
   const [commandStatus, setCommandStatus] = useState('');
   const [sending, setSending] = useState(false);
-  const [pin, setPin] = useState('');
   const controlRevision = useRef(0);
   const timerField = useRef(null);
-
-  // PIN disimpan selama tab browser masih terbuka.
-  useEffect(() => {
-    try {
-      const saved = sessionStorage.getItem(PIN_STORAGE_KEY);
-      if (saved) setPin(saved);
-    } catch {}
-  }, []);
-
-  function updatePin(value) {
-    setPin(value);
-    try {
-      if (value) sessionStorage.setItem(PIN_STORAGE_KEY, value);
-      else sessionStorage.removeItem(PIN_STORAGE_KEY);
-    } catch {}
-  }
 
   useEffect(() => {
     const controller = new AbortController();
@@ -174,10 +155,6 @@ export default function Dashboard() {
     const state = event.nativeEvent.submitter?.value;
     const fields = new FormData(event.currentTarget);
     if (setting ? !fields.has(setting) : !['nyala', 'stop'].includes(state)) return;
-    if (!pin) {
-      setCommandStatus('Isi PIN kontrol terlebih dahulu.');
-      return;
-    }
     let body = { state };
     if (setting) {
       body = { [setting]: Number(fields.get(setting)) };
@@ -195,11 +172,10 @@ export default function Dashboard() {
     try {
       const response = await fetch('/api/roaster', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Control-Pin': pin },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
       const result = await response.json();
-      if (response.status === 401) updatePin('');
       if (!response.ok) throw new Error(result.error);
       if (setting === 'timerMinutes') {
         setCommandStatus(`Timer ${result.timerMinutes} menit tersimpan di Firebase. Cek setelan ESP32 untuk konfirmasi.`);
@@ -243,14 +219,6 @@ export default function Dashboard() {
           <section className="panel control" aria-labelledby="control-title">
             <div className="section-head"><h2 id="control-title">Kontrol ESP32</h2><span>{online ? 'Terhubung' : 'Offline'}</span></div>
             <div className="control-body">
-              <form className="control-form" onSubmit={event => event.preventDefault()} aria-describedby="pin-hint">
-                <label>PIN kontrol
-                  <input name="pin" type="password" autoComplete="current-password" value={pin}
-                    onChange={event => updatePin(event.target.value)} />
-                </label>
-              </form>
-              <p className="control-hint" id="pin-hint">PIN wajib diisi untuk mengirim perintah. Tersimpan selama tab ini terbuka.</p>
-
               <dl className="control-state">
                 <div><dt>Status perangkat</dt><dd>{system?.state ?? '—'}</dd></div>
                 <div><dt>Permintaan diterima</dt><dd>{system?.requestedState ?? '—'}</dd></div>
