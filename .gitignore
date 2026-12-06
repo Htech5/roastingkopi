@@ -1,0 +1,5 @@
+node_modules/
+.next/
+.roast-data/
+.env*
+AGENTS.md
