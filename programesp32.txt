@@ -1,0 +1,3645 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <Adafruit_ADS1X15.h>
+#include <AccelStepper.h>
+#include <EEPROM.h>
+#include <LiquidCrystal_I2C.h>
+#include "MAX6675.h"
+
+#include <WiFi.h>
+#include <WiFiManager.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include "firebase_ca.h"
+
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/queue.h>
+
+#include <math.h>
+#include <stddef.h>
+#include <string.h>
+#include <time.h>
+
+// =================================
+// PIN CONFIGURATION
+// =================================
+
+#define STEP_PIN 33
+#define DIR_PIN 32
+
+#define ADS_SDA 21
+#define ADS_SCL 22
+
+#define RELAY_PIN 13
+#define RELAY_LAMPU 12
+
+#define TEMP_DATA_PIN 23
+#define TEMP_CLOCK_PIN 18
+
+#define TEMP_PID_CS_PIN 26
+#define TEMP_MONITOR_CS_PIN 25
+
+#define RELAY_ON LOW
+#define RELAY_OFF HIGH
+
+// Pin 12: nyala = LOW, stop = HIGH.
+#define LAMPU_NYALA LOW
+#define LAMPU_STOP HIGH
+
+// Channel ADS1115 untuk feedback posisi.
+#define ADS_CHANNEL ADS1X15_REG_CONFIG_MUX_SINGLE_3
+
+// =================================
+// ROTARY ENCODER
+// =================================
+
+#define ENC_CLK_PIN 4
+#define ENC_DT_PIN 15
+#define ENC_SW_PIN 2
+
+// Jumlah perubahan sinyal per 1 klik putaran.
+// Kalau 1 klik terhitung 2 langkah, ganti ke 2.
+// Kalau harus 2 klik baru bergerak, ganti ke 2.
+const int ENCODER_STEPS_PER_DETENT = 4;
+
+// Ganti true kalau arah putar terbalik.
+const bool ENCODER_REVERSE = false;
+
+const unsigned long BUTTON_DEBOUNCE = 50;
+
+// =================================
+// LCD MENU CONFIGURATION
+// =================================
+
+const int UI_TARGET_STEP = 10;
+const int UI_TARGET_MIN = 10;
+const int UI_TARGET_DEFAULT = 50;
+
+const int UI_SPEED_STEP = 10;
+
+// Timer dalam menit. 0 = OFF (tanpa timer).
+const int UI_TIMER_STEP = 5;
+const int UI_TIMER_MAX = 180;
+
+// =================================
+// MOTOR DC BTS7960
+// =================================
+
+// Wiring:
+// RPWM -> 5V, LPWM -> GND
+// R_EN + L_EN -> GPIO27 (PWM)
+// R_IS, L_IS -> tidak disambung
+#define MOTOR_PWM_PIN 27
+
+// PWM lewat pin EN: 1 kHz.
+const uint32_t MOTOR_PWM_FREQ = 1000;
+const uint8_t MOTOR_PWM_RES = 10;        // 0 - 1023
+const uint32_t MOTOR_PWM_MAX = (1 << MOTOR_PWM_RES) - 1;
+
+#if ESP_ARDUINO_VERSION_MAJOR < 3
+const uint8_t MOTOR_PWM_CH = 0;
+#endif
+
+// Kecepatan perubahan speed (persen per detik).
+// 20 = dari 0 ke 100% butuh 5 detik.
+const float MOTOR_RAMP_UP = 20.0f;
+const float MOTOR_RAMP_DOWN = 20.0f;
+
+const unsigned long MOTOR_UPDATE_INTERVAL = 20;   // 50 Hz
+
+// =================================
+// LCD CONFIGURATION
+// =================================
+
+#define LCD_ADDRESS 0x27
+#define LCD_COLUMNS 20
+#define LCD_ROWS 4
+
+// =================================
+// FIREBASE CONFIGURATION
+// =================================
+
+#define API_KEY "ISI_API_KEY_FIREBASE"
+
+#define DATABASE_URL \
+  "https://roastingkopi-default-rtdb.asia-southeast1.firebasedatabase.app"
+
+#define USER_EMAIL "ISI_EMAIL_FIREBASE"
+#define USER_PASSWORD "ISI_PASSWORD_FIREBASE"
+
+#define CONTROL_PATH "/roaster/control"
+#define TELEMETRY_PATH "/roaster/telemetry"
+
+// =================================
+// WIFI MANAGER
+// =================================
+
+#define WIFI_AP_NAME "RoastingKopi"
+#define WIFI_AP_PASSWORD "GANTI_PASSWORD_AP"
+
+// Portal setup otomatis tutup setelah 3 menit,
+// lalu mencoba WiFi tersimpan lagi.
+const unsigned long WIFI_PORTAL_TIMEOUT_S = 180;
+
+// Tunggu reconnect otomatis sebelum buka portal.
+const unsigned long WIFI_RECONNECT_WAIT = 20000UL;
+
+// Jeda sebelum mencoba ulang saat gagal di setup.
+const unsigned long SETUP_RETRY_DELAY = 3000UL;
+
+// =================================
+// SYSTEM CONFIGURATION
+// =================================
+
+const bool REQUEST_OUTPUT_ENABLED = true;
+
+const bool HEAT_INCREASES_WITH_VOLTAGE = true;
+const bool INVERT_DIRECTION = false;
+
+const float IGNITION_THRESHOLD = 20.0f;
+
+// Batas bukaan stepper maksimum (persen).
+// Output PID otomatis dibatasi ke nilai ini.
+const float MAX_OPEN_PERCENT = 50.0f;
+
+// =================================
+// TEMPERATURE CONFIGURATION
+// =================================
+
+const float MAX_TARGET_C = 100.0f;
+
+// Hanya untuk memutus relay, bukan fault.
+const float TRIP_TEMP_C = 110.0f;
+
+// Koreksi offset sensor PID (CS26).
+const float TEMP_PID_OFFSET = 14.0f;
+
+// =================================
+// VOLTAGE CONFIGURATION
+// =================================
+
+const float MIN_VOLTAGE = 0.0f;
+const float MAX_VOLTAGE = 1.89f;
+
+const float VOLTAGE_OFFSET = 0.004f;
+const float VOLTAGE_TOLERANCE = 0.01f;
+
+// =================================
+// STEPPER CONFIGURATION
+// =================================
+
+const float MAX_SPEED = 2000;
+const float MIN_SPEED = 60;
+const float SPEED_GAIN = 2000;
+
+// =================================
+// INTERVAL CONFIGURATION
+// =================================
+
+const unsigned long TEMP_INTERVAL = 1000;
+const unsigned long ADC_INTERVAL = 8;
+const unsigned long ADC_TIMEOUT = 150;
+const unsigned long ADS_RETRY_INTERVAL = 1000;
+
+const unsigned long LCD_INTERVAL = 500;
+const unsigned long LCD_CHAR_INTERVAL = 5;
+
+// Sinkron ulang LCD (anti karakter aneh).
+const unsigned long LCD_RESYNC_INTERVAL = 10000UL;
+const unsigned long LCD_RESYNC_DELAY = 300UL;
+
+const unsigned long CONTROL_INTERVAL = 500;
+const unsigned long FIREBASE_INTERVAL = 2000;
+
+const unsigned long CLOUD_STATUS_TIMEOUT = 6000;
+
+const unsigned long START_RETRY_INTERVAL = 1000;
+
+const unsigned long TOKEN_REFRESH_INTERVAL = 3000000UL;
+
+const uint32_t I2C_CLOCK_HZ = 100000;
+
+// =================================
+// AUTO-TUNING CONFIGURATION
+// =================================
+
+const float TUNE_STEP = 10.0f;
+const float TUNE_BAND = 0.5f;
+const float TUNE_MAX_EXCURSION = 5.0f;
+
+const unsigned long TUNE_TIMEOUT = 900000UL;
+const unsigned long WARMUP_TIMEOUT = 1800000UL;
+const unsigned long STABLE_DURATION = 10000UL;
+
+const float STABLE_TOLERANCE = 2.0f;
+const float STABLE_RATE = 0.25f;
+
+const float PI_VALUE = 3.14159265f;
+
+// =================================
+// EEPROM CONFIGURATION
+// =================================
+
+const int EEPROM_ADDRESS = 0;
+const uint32_t EEPROM_MAGIC = 0x50494431;
+
+struct PIDRecord
+{
+  uint32_t magic;
+
+  float kp;
+  float ki;
+  float kd;
+
+  uint32_t checksum;
+};
+
+bool eepromReady = false;
+bool pidSaved = false;
+
+// =================================
+// OBJECT
+// =================================
+
+AccelStepper stepper(
+  AccelStepper::DRIVER,
+  STEP_PIN,
+  DIR_PIN
+);
+
+Adafruit_ADS1115 ads;
+
+LiquidCrystal_I2C lcd(
+  LCD_ADDRESS,
+  LCD_COLUMNS,
+  LCD_ROWS
+);
+
+MAX6675 thermoCouplePID(
+  TEMP_PID_CS_PIN,
+  TEMP_DATA_PIN,
+  TEMP_CLOCK_PIN
+);
+
+MAX6675 thermoCoupleMonitor(
+  TEMP_MONITOR_CS_PIN,
+  TEMP_DATA_PIN,
+  TEMP_CLOCK_PIN
+);
+
+WiFiManager wm;
+
+// Token Firebase hasil login di setup.
+String setupIdToken;
+unsigned long setupTokenTime = 0;
+
+// =================================
+// SYSTEM MODE
+// =================================
+
+enum Mode
+{
+  IDLE,
+  PID_RUN,
+  TUNING
+};
+
+Mode mode = IDLE;
+
+// =================================
+// PID VARIABLES
+// =================================
+
+float Kp = 2.0f;
+float Ki = 0.02f;
+float Kd = 1.0f;
+
+float currentTemperature = NAN;
+float monitorTemperature = NAN;
+
+float targetTemperature = 0.0f;
+
+float currentVoltage = NAN;
+float targetVoltage = 0.0f;
+
+float currentRawADC = NAN;
+
+float heatOutput = 0;
+
+float integral = 0;
+float previousTemp = NAN;
+float derivative = 0;
+
+// =================================
+// SYSTEM VARIABLES
+// =================================
+
+bool tempOK = false;
+bool monitorTempOK = false;
+
+bool adsOK = false;
+
+bool positionReady = false;
+bool positionEnabled = false;
+
+bool relayActive = false;
+bool ignitionRequest = false;
+
+bool returningToZero = false;
+
+bool systemEnabled = false;
+
+bool tuned = false;
+
+int pidFailCount = 0;
+int monitorFailCount = 0;
+
+const int TEMP_FAIL_LIMIT = 3;
+const int TEMP_READ_RETRY = 3;
+
+const float TEMP_MIN_VALID = 1.0f;
+const float TEMP_MAX_VALID = 700.0f;
+
+// Perubahan maksimal yang masuk akal per pembacaan (1 detik).
+const float TEMP_MAX_JUMP = 15.0f;
+
+// =================================
+// MOTOR DC VARIABLES
+// =================================
+
+float motorTargetPercent = 0.0f;    // setting speed
+float motorCurrentPercent = 0.0f;   // speed aktual setelah ramp
+
+unsigned long lastMotorUpdate = 0;
+
+// =================================
+// TIMER VARIABLES
+// =================================
+
+int timerSettingMin = 0;            // 0 = OFF
+
+bool timerActive = false;
+
+unsigned long timerStartMs = 0;
+unsigned long timerDurationMs = 0;
+
+// =================================
+// LCD MENU VARIABLES
+// =================================
+
+enum UiItem
+{
+  UI_STATUS,
+  UI_TARGET,
+  UI_SPEED,
+  UI_TIMER,
+  UI_ITEM_COUNT
+};
+
+int uiCursor = UI_STATUS;
+bool uiEditing = false;
+int uiEditValue = 0;
+
+// Setting target suhu (dipakai saat NYALA dari LCD).
+float uiTargetSetting = UI_TARGET_DEFAULT;
+
+// Encoder (diisi oleh interrupt).
+volatile int32_t encoderCount = 0;
+volatile uint8_t encoderState = 0;
+
+portMUX_TYPE encoderMux = portMUX_INITIALIZER_UNLOCKED;
+
+int32_t encoderLastCount = 0;
+
+// =================================
+// FIREBASE CONTROL VARIABLES
+// =================================
+
+bool requestedRun = false;
+
+float requestedTarget = 0.0f;
+
+bool cloudCommandReceived = false;
+
+unsigned long lastCommandAt = 0;
+
+unsigned long lastStartRetry = 0;
+
+// Nomor urut perubahan dari LCD.
+// localSeq  : perubahan terakhir di LCD.
+// syncedSeq : perubahan terakhir yang sudah tersimpan di Firebase.
+volatile uint32_t localSeq = 0;
+volatile uint32_t syncedSeq = 0;
+
+// =================================
+// TIME VARIABLES
+// =================================
+
+unsigned long lastTemp = 0;
+unsigned long lastADC = 0;
+unsigned long adcStart = 0;
+unsigned long lastADSRetry = 0;
+
+unsigned long lastPositionSample = 0;
+
+int32_t adcSum = 0;
+int adcCount = 0;
+
+// =================================
+// LCD VARIABLES
+// =================================
+
+bool lcdReady = false;
+
+unsigned long lastLCD = 0;
+unsigned long lastLCDChar = 0;
+
+char lcdDesired[4][21];
+char lcdDisplayed[4][21];
+
+int lcdCursorIndex = 0;
+
+unsigned long lastLcdResync = 0;
+unsigned long lcdResyncRequestAt = 0;
+bool lcdResyncRequested = false;
+
+// =================================
+// AUTO-TUNING VARIABLES
+// =================================
+
+bool autoTunePending = false;
+bool stableStarted = false;
+
+unsigned long warmupStart = 0;
+unsigned long stableStart = 0;
+
+float tuneBias = 0;
+
+float cycleMin = 0;
+float cycleMax = 0;
+
+float sumAmp = 0;
+float sumPeriod = 0;
+
+int cycles = 0;
+
+bool tuneHigh = false;
+bool haveUpper = false;
+bool discardedCycle = false;
+
+unsigned long tuneStart = 0;
+unsigned long lastUpper = 0;
+
+// =================================
+// FIREBASE STRUCTURES
+// =================================
+
+struct CloudCommand
+{
+  bool run;
+  float target;
+  float targetSetting;   // -1 = tidak ada
+  float motorSpeed;      // -1 = tidak berubah
+  int timerMinutes;      // -1 = tidak berubah
+  uint32_t seq;
+  unsigned long receivedAt;
+};
+
+// Perubahan dari LCD yang dikirim ke Firebase.
+struct LocalCommand
+{
+  bool run;
+  float target;
+  float motorSpeed;
+  int timerMinutes;
+  uint32_t seq;
+};
+
+struct Telemetry
+{
+  float target;
+  float requestedTarget;
+
+  float temperature1;
+  float temperature2;
+
+  float kp;
+  float ki;
+  float kd;
+
+  float pidOutput;
+
+  float motorPosition;
+  float adsVoltage;
+  float adsRaw;
+  float targetVoltage;
+
+  long motorStep;
+
+  float motorSpeedTarget;
+  float motorSpeedActual;
+
+  int timerSetMinutes;
+  bool timerActive;
+  long timerRemainingSec;
+
+  bool running;
+  bool requestedRun;
+  bool homing;
+
+  bool relay;
+  bool ignitionRequest;
+
+  bool tuned;
+  bool pidSaved;
+
+  bool temperature1Valid;
+  bool temperature2Valid;
+  bool adsValid;
+
+  int cycles;
+
+  char modeName[16];
+};
+
+QueueHandle_t controlQueue = nullptr;
+QueueHandle_t firebaseQueue = nullptr;
+QueueHandle_t localQueue = nullptr;
+
+unsigned long lastFirebase = 0;
+
+// Deklarasi awal (fungsinya ada di bagian LCD).
+void requestLcdResync();
+
+// =================================
+// EEPROM CHECKSUM
+// =================================
+
+uint32_t calculateChecksum(const PIDRecord &data)
+{
+  const uint8_t *bytes =
+    reinterpret_cast<const uint8_t *>(&data);
+
+  uint32_t hash = 2166136261UL;
+
+  for (size_t i = 0; i < offsetof(PIDRecord, checksum); i++)
+  {
+    hash ^= bytes[i];
+    hash *= 16777619UL;
+  }
+
+  return hash;
+}
+
+// =================================
+// VALIDATE PID
+// =================================
+
+bool validPID(float kp, float ki, float kd)
+{
+  return
+    isfinite(kp) &&
+    isfinite(ki) &&
+    isfinite(kd) &&
+    kp > 0 &&
+    ki >= 0 &&
+    kd >= 0;
+}
+
+bool validRecord(const PIDRecord &data)
+{
+  return
+    data.magic == EEPROM_MAGIC &&
+    data.checksum == calculateChecksum(data) &&
+    validPID(data.kp, data.ki, data.kd);
+}
+
+// =================================
+// LOAD PID FROM EEPROM
+// =================================
+
+void loadPID()
+{
+  if (!eepromReady)
+  {
+    return;
+  }
+
+  PIDRecord data;
+
+  EEPROM.get(EEPROM_ADDRESS, data);
+
+  if (validRecord(data))
+  {
+    Kp = data.kp;
+    Ki = data.ki;
+    Kd = data.kd;
+
+    tuned = true;
+    pidSaved = true;
+  }
+  else
+  {
+    tuned = false;
+    pidSaved = false;
+  }
+}
+
+// =================================
+// SAVE PID TO EEPROM
+// =================================
+
+bool savePID()
+{
+  if (!eepromReady || !validPID(Kp, Ki, Kd))
+  {
+    return false;
+  }
+
+  PIDRecord oldData;
+
+  EEPROM.get(EEPROM_ADDRESS, oldData);
+
+  if (
+    validRecord(oldData) &&
+    oldData.kp == Kp &&
+    oldData.ki == Ki &&
+    oldData.kd == Kd &&
+    pidSaved
+  )
+  {
+    return true;
+  }
+
+  PIDRecord data = {};
+
+  data.magic = EEPROM_MAGIC;
+
+  data.kp = Kp;
+  data.ki = Ki;
+  data.kd = Kd;
+
+  data.checksum = calculateChecksum(data);
+
+  EEPROM.put(EEPROM_ADDRESS, data);
+
+  pidSaved = EEPROM.commit();
+
+  return pidSaved;
+}
+
+// =================================
+// STATUS CHECK
+// =================================
+
+bool cloudOnline()
+{
+  return
+    cloudCommandReceived &&
+    millis() - lastCommandAt <= CLOUD_STATUS_TIMEOUT;
+}
+
+bool temperatureFresh()
+{
+  return
+    tempOK &&
+    isfinite(currentTemperature) &&
+    millis() - lastTemp <= 2 * TEMP_INTERVAL;
+}
+
+bool positionFresh()
+{
+  return
+    adsOK &&
+    positionReady &&
+    isfinite(currentVoltage) &&
+    millis() - lastPositionSample <= ADC_TIMEOUT;
+}
+
+bool systemRunning()
+{
+  return
+    systemEnabled &&
+    !returningToZero &&
+    (mode == PID_RUN || mode == TUNING);
+}
+
+// Status perintah: NYALA atau STOP.
+bool commandIsNyala()
+{
+  return requestedRun && requestedTarget > 0;
+}
+
+// =================================
+// TIMER
+// =================================
+
+void startTimer()
+{
+  if (timerSettingMin > 0)
+  {
+    timerActive = true;
+    timerStartMs = millis();
+    timerDurationMs = (unsigned long)timerSettingMin * 60000UL;
+  }
+  else
+  {
+    timerActive = false;
+  }
+}
+
+unsigned long timerRemainingMs()
+{
+  if (!timerActive)
+  {
+    return 0;
+  }
+
+  unsigned long elapsed = millis() - timerStartMs;
+
+  if (elapsed >= timerDurationMs)
+  {
+    return 0;
+  }
+
+  return timerDurationMs - elapsed;
+}
+
+// Ubah setting timer. Kalau sedang NYALA,
+// hitung mundur dimulai ulang dari nilai baru.
+void setTimerSetting(int minutes)
+{
+  minutes = constrain(minutes, 0, UI_TIMER_MAX);
+
+  if (minutes == timerSettingMin)
+  {
+    return;
+  }
+
+  timerSettingMin = minutes;
+
+  if (commandIsNyala())
+  {
+    startTimer();
+  }
+}
+
+// =================================
+// SET HEATING OUTPUT
+// =================================
+
+void setHeat(float percent)
+{
+  // Bukaan dibatasi 0 - MAX_OPEN_PERCENT.
+  heatOutput = constrain(
+    percent,
+    0.0f,
+    MAX_OPEN_PERCENT
+  );
+
+  float position =
+    HEAT_INCREASES_WITH_VOLTAGE
+    ? heatOutput
+    : 100.0f - heatOutput;
+
+  targetVoltage =
+    MIN_VOLTAGE +
+    position * 0.01f *
+    (MAX_VOLTAGE - MIN_VOLTAGE);
+}
+
+// =================================
+// GET STEPPER POSITION
+// =================================
+
+float getPositionPercent()
+{
+  if (!positionFresh())
+  {
+    return NAN;
+  }
+
+  float position =
+    (currentVoltage - MIN_VOLTAGE) * 100.0f /
+    (MAX_VOLTAGE - MIN_VOLTAGE);
+
+  return constrain(position, 0.0f, 100.0f);
+}
+
+// =================================
+// GET MODE NAME
+// =================================
+
+const char *getModeName()
+{
+  if (returningToZero)
+  {
+    return "HOMING";
+  }
+
+  if (mode == TUNING)
+  {
+    return "TUNING";
+  }
+
+  if (mode == PID_RUN)
+  {
+    return autoTunePending ? "WARMUP" : "PID";
+  }
+
+  if (requestedRun)
+  {
+    return "READY";
+  }
+
+  return "STOP";
+}
+
+const char *getShortMode()
+{
+  if (returningToZero)
+  {
+    return "HOME";
+  }
+
+  if (mode == TUNING)
+  {
+    return "TUNE";
+  }
+
+  if (systemRunning())
+  {
+    return autoTunePending ? "WARM" : "RUN";
+  }
+
+  if (commandIsNyala())
+  {
+    return "RDY";
+  }
+
+  return "";
+}
+
+// =================================
+// RELAY & PID RESET
+// =================================
+
+void deactivateRelay()
+{
+  digitalWrite(RELAY_PIN, RELAY_OFF);
+
+  relayActive = false;
+}
+
+void resetPIDControl()
+{
+  integral = 0;
+  derivative = 0;
+
+  previousTemp = NAN;
+
+  autoTunePending = false;
+  stableStarted = false;
+
+  cycles = 0;
+}
+
+// =================================
+// RETURN STEPPER TO ZERO
+// =================================
+
+void returnMotorToZero()
+{
+  stepper.setSpeed(0);
+
+  heatOutput = 0;
+  targetVoltage = MIN_VOLTAGE;
+
+  if (HEAT_INCREASES_WITH_VOLTAGE && positionFresh())
+  {
+    positionEnabled = true;
+    returningToZero = true;
+  }
+  else
+  {
+    positionEnabled = false;
+    returningToZero = false;
+  }
+}
+
+// =================================
+// STOP SYSTEM
+// =================================
+
+void stopSystem(bool returnToZero)
+{
+  deactivateRelay();
+
+  ignitionRequest = false;
+  systemEnabled = false;
+
+  targetTemperature = 0.0f;
+
+  resetPIDControl();
+
+  heatOutput = 0;
+
+  stepper.setSpeed(0);
+
+  positionEnabled = false;
+  returningToZero = false;
+
+  mode = IDLE;
+
+  if (returnToZero)
+  {
+    returnMotorToZero();
+  }
+}
+
+// =================================
+// AUTOMATIC RELAY REQUEST
+// =================================
+
+void controlRelay()
+{
+  bool active =
+    systemRunning() &&
+    temperatureFresh() &&
+    positionFresh() &&
+    positionEnabled &&
+    currentTemperature < TRIP_TEMP_C &&
+    targetTemperature > currentTemperature;
+
+  if (!active)
+  {
+    ignitionRequest = false;
+
+    if (relayActive)
+    {
+      requestLcdResync();
+    }
+
+    deactivateRelay();
+
+    return;
+  }
+
+  float position = getPositionPercent();
+
+  if (position < IGNITION_THRESHOLD)
+  {
+    ignitionRequest = true;
+  }
+  else if (position > IGNITION_THRESHOLD)
+  {
+    ignitionRequest = false;
+  }
+
+  bool next =
+    REQUEST_OUTPUT_ENABLED &&
+    ignitionRequest;
+
+  if (next != relayActive)
+  {
+    digitalWrite(
+      RELAY_PIN,
+      next ? RELAY_ON : RELAY_OFF
+    );
+
+    relayActive = next;
+
+    // Relay berpindah: LCD disinkron ulang.
+    requestLcdResync();
+  }
+}
+
+// =================================
+// MOTOR DC BTS7960
+// =================================
+
+void writeMotor(float percent)
+{
+  uint32_t duty = (uint32_t)(
+    constrain(percent, 0.0f, 100.0f) * 0.01f *
+    MOTOR_PWM_MAX + 0.5f
+  );
+
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(MOTOR_PWM_PIN, duty);
+#else
+  ledcWrite(MOTOR_PWM_CH, duty);
+#endif
+}
+
+void initMotor()
+{
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcAttach(MOTOR_PWM_PIN, MOTOR_PWM_FREQ, MOTOR_PWM_RES);
+#else
+  ledcSetup(MOTOR_PWM_CH, MOTOR_PWM_FREQ, MOTOR_PWM_RES);
+  ledcAttachPin(MOTOR_PWM_PIN, MOTOR_PWM_CH);
+#endif
+
+  motorCurrentPercent = 0.0f;
+  writeMotor(0.0f);
+
+  lastMotorUpdate = millis();
+}
+
+// Soft start, soft stop, dan perubahan speed halus.
+void updateMotor()
+{
+  unsigned long now = millis();
+
+  if (now - lastMotorUpdate < MOTOR_UPDATE_INTERVAL)
+  {
+    return;
+  }
+
+  float dt = (now - lastMotorUpdate) * 0.001f;
+
+  if (dt > 0.1f)
+  {
+    dt = 0.1f;
+  }
+
+  lastMotorUpdate = now;
+
+  // Nyala: menuju motorSpeed. Stop: menuju 0.
+  float target =
+    requestedRun ? motorTargetPercent : 0.0f;
+
+  if (motorCurrentPercent < target)
+  {
+    motorCurrentPercent = fminf(
+      target,
+      motorCurrentPercent + MOTOR_RAMP_UP * dt
+    );
+  }
+  else if (motorCurrentPercent > target)
+  {
+    motorCurrentPercent = fmaxf(
+      target,
+      motorCurrentPercent - MOTOR_RAMP_DOWN * dt
+    );
+  }
+
+  writeMotor(motorCurrentPercent);
+}
+
+// =================================
+// STEPPER POSITION CONTROL
+// =================================
+
+void controlPosition()
+{
+  if (!positionEnabled || !positionFresh())
+  {
+    stepper.setSpeed(0);
+
+    return;
+  }
+
+  float error = targetVoltage - currentVoltage;
+
+  // Posisi sudah tercapai.
+  if (fabsf(error) <= VOLTAGE_TOLERANCE)
+  {
+    stepper.setSpeed(0);
+
+    if (returningToZero)
+    {
+      returningToZero = false;
+      positionEnabled = false;
+
+      stepper.setCurrentPosition(0);
+
+      mode = IDLE;
+    }
+
+    return;
+  }
+
+  int direction = error > 0 ? 1 : -1;
+
+  float speed = constrain(
+    fabsf(error) * SPEED_GAIN,
+    MIN_SPEED,
+    MAX_SPEED
+  );
+
+  if (INVERT_DIRECTION)
+  {
+    direction *= -1;
+  }
+
+  stepper.setSpeed(direction * speed);
+}
+
+// =================================
+// ADS1115 INIT
+// =================================
+
+bool beginADS()
+{
+  if (!ads.begin(0x48, &Wire))
+  {
+    return false;
+  }
+
+  ads.setGain(GAIN_ONE);
+  ads.setDataRate(RATE_ADS1115_250SPS);
+
+  ads.startADCReading(ADS_CHANNEL, false);
+
+  adcStart = millis();
+  lastADC = adcStart;
+
+  adcSum = 0;
+  adcCount = 0;
+
+  return true;
+}
+
+// =================================
+// READ ADS1115 NON-BLOCKING
+// =================================
+
+void readPosition()
+{
+  unsigned long now = millis();
+
+  // ADS belum terdeteksi: coba lagi tiap 1 detik.
+  if (!adsOK)
+  {
+    if (now - lastADSRetry >= ADS_RETRY_INTERVAL)
+    {
+      lastADSRetry = now;
+
+      adsOK = beginADS();
+    }
+
+    return;
+  }
+
+  if (now - lastADC < ADC_INTERVAL)
+  {
+    return;
+  }
+
+  lastADC = now;
+
+  // Konversi macet: mulai ulang.
+  if (now - adcStart > ADC_TIMEOUT)
+  {
+    ads.startADCReading(ADS_CHANNEL, false);
+
+    adcStart = millis();
+
+    adcSum = 0;
+    adcCount = 0;
+
+    return;
+  }
+
+  if (!ads.conversionComplete())
+  {
+    return;
+  }
+
+  int16_t raw = ads.getLastConversionResults();
+
+  ads.startADCReading(ADS_CHANNEL, false);
+
+  adcStart = millis();
+
+  adcSum += raw;
+  adcCount++;
+
+  // Rata-rata 4 pembacaan.
+  if (adcCount < 4)
+  {
+    return;
+  }
+
+  currentRawADC = adcSum / 4.0f;
+
+  adcSum = 0;
+  adcCount = 0;
+
+  float voltage =
+    ads.computeVolts(1) * currentRawADC +
+    VOLTAGE_OFFSET;
+
+  if (!isfinite(voltage))
+  {
+    return;
+  }
+
+  currentVoltage = constrain(
+    voltage,
+    MIN_VOLTAGE,
+    MAX_VOLTAGE
+  );
+
+  lastPositionSample = millis();
+
+  positionReady = true;
+
+  controlPosition();
+}
+
+// =================================
+// PID TEMPERATURE CONTROL
+// =================================
+
+void runPID(float dt)
+{
+  if (dt <= 0)
+  {
+    return;
+  }
+
+  float error =
+    targetTemperature - currentTemperature;
+
+  // Derivative on measurement.
+  if (isfinite(previousTemp))
+  {
+    float d =
+      -(currentTemperature - previousTemp) / dt;
+
+    derivative = 0.7f * derivative + 0.3f * d;
+  }
+  else
+  {
+    derivative = 0;
+  }
+
+  previousTemp = currentTemperature;
+
+  float candidate = constrain(
+    integral + Ki * error * dt,
+    -100.0f,
+    MAX_OPEN_PERCENT
+  );
+
+  float u =
+    Kp * error +
+    candidate +
+    Kd * derivative;
+
+  // Anti-windup mengikuti batas bukaan.
+  if (!(
+    (u > MAX_OPEN_PERCENT && error > 0) ||
+    (u < 0 && error < 0)
+  ))
+  {
+    integral = candidate;
+  }
+
+  float output =
+    Kp * error +
+    integral +
+    Kd * derivative;
+
+  setHeat(output);
+}
+
+// =================================
+// AUTO-TUNING
+// =================================
+
+void tuneLevel(bool high)
+{
+  tuneHigh = high;
+
+  setHeat(
+    high
+    ? tuneBias + TUNE_STEP
+    : tuneBias - TUNE_STEP
+  );
+}
+
+bool canStartTune()
+{
+  return
+    systemRunning() &&
+    mode == PID_RUN &&
+    temperatureFresh() &&
+    positionFresh() &&
+
+    fabsf(currentTemperature - targetTemperature)
+      <= STABLE_TOLERANCE &&
+
+    heatOutput >= TUNE_STEP &&
+    heatOutput <= MAX_OPEN_PERCENT - TUNE_STEP &&
+
+    fabsf(targetVoltage - currentVoltage)
+      <= 2 * VOLTAGE_TOLERANCE;
+}
+
+bool startTune()
+{
+  if (!canStartTune())
+  {
+    return false;
+  }
+
+  autoTunePending = false;
+  stableStarted = false;
+
+  tuneBias = heatOutput;
+
+  tuneStart = millis();
+
+  haveUpper = false;
+  discardedCycle = false;
+
+  cycles = 0;
+
+  sumAmp = 0;
+  sumPeriod = 0;
+
+  cycleMin = currentTemperature;
+  cycleMax = currentTemperature;
+
+  mode = TUNING;
+
+  tuneLevel(
+    currentTemperature <
+    targetTemperature + TUNE_BAND
+  );
+
+  return true;
+}
+
+// Batalkan tuning, kembali ke PID biasa.
+void abortTune()
+{
+  mode = PID_RUN;
+
+  autoTunePending = false;
+  stableStarted = false;
+
+  derivative = 0;
+  previousTemp = currentTemperature;
+
+  integral = constrain(
+    tuneBias,
+    -100.0f,
+    MAX_OPEN_PERCENT
+  );
+
+  setHeat(tuneBias);
+}
+
+void checkAutoTune()
+{
+  if (
+    !autoTunePending ||
+    !systemEnabled ||
+    mode != PID_RUN
+  )
+  {
+    return;
+  }
+
+  unsigned long now = millis();
+
+  if (now - warmupStart >= WARMUP_TIMEOUT)
+  {
+    autoTunePending = false;
+    stableStarted = false;
+
+    return;
+  }
+
+  bool stable =
+    canStartTune() &&
+    fabsf(derivative) <= STABLE_RATE;
+
+  if (!stable)
+  {
+    stableStarted = false;
+
+    return;
+  }
+
+  if (!stableStarted)
+  {
+    stableStarted = true;
+    stableStart = now;
+
+    return;
+  }
+
+  if (now - stableStart >= STABLE_DURATION)
+  {
+    startTune();
+  }
+}
+
+void runTune(unsigned long now)
+{
+  if (!systemRunning())
+  {
+    return;
+  }
+
+  if (
+    now - tuneStart >= TUNE_TIMEOUT ||
+    fabsf(currentTemperature - targetTemperature)
+      > TUNE_MAX_EXCURSION
+  )
+  {
+    abortTune();
+
+    return;
+  }
+
+  cycleMin = fminf(cycleMin, currentTemperature);
+  cycleMax = fmaxf(cycleMax, currentTemperature);
+
+  bool upper =
+    tuneHigh &&
+    currentTemperature >=
+    targetTemperature + TUNE_BAND;
+
+  bool lower =
+    !tuneHigh &&
+    currentTemperature <=
+    targetTemperature - TUNE_BAND;
+
+  if (!(upper || lower))
+  {
+    return;
+  }
+
+  if (upper)
+  {
+    if (haveUpper)
+    {
+      float amp = (cycleMax - cycleMin) * 0.5f;
+
+      float period = (now - lastUpper) * 0.001f;
+
+      // Abaikan siklus pertama.
+      if (!discardedCycle)
+      {
+        discardedCycle = true;
+      }
+      else if (amp > TUNE_BAND && period >= 6.0f)
+      {
+        // Validasi konsistensi siklus.
+        if (
+          cycles &&
+          (
+            fabsf(amp - sumAmp / cycles) >
+              0.3f * sumAmp / cycles ||
+            fabsf(period - sumPeriod / cycles) >
+              0.3f * sumPeriod / cycles
+          )
+        )
+        {
+          cycles = 0;
+
+          sumAmp = 0;
+          sumPeriod = 0;
+        }
+
+        sumAmp += amp;
+        sumPeriod += period;
+
+        cycles++;
+
+        // Hitung setelah 3 siklus konsisten.
+        if (cycles >= 3)
+        {
+          float averageAmp = sumAmp / cycles;
+
+          float Tu = sumPeriod / cycles;
+
+          float Ku =
+            4.0f * TUNE_STEP /
+            (PI_VALUE * averageAmp);
+
+          // Modified Ziegler-Nichols.
+          float newKp = 0.3f * Ku;
+          float newKi = 2.0f * newKp / Tu;
+          float newKd = newKp * Tu / 8.0f;
+
+          if (!validPID(newKp, newKi, newKd))
+          {
+            abortTune();
+
+            return;
+          }
+
+          Kp = newKp;
+          Ki = newKi;
+          Kd = newKd;
+
+          tuned = true;
+
+          mode = PID_RUN;
+
+          autoTunePending = false;
+
+          derivative = 0;
+
+          previousTemp = currentTemperature;
+
+          integral =
+            tuneBias -
+            Kp * (targetTemperature - currentTemperature);
+
+          integral = constrain(
+            integral,
+            -100.0f,
+            MAX_OPEN_PERCENT
+          );
+
+          setHeat(tuneBias);
+
+          deactivateRelay();
+
+          savePID();
+
+          return;
+        }
+      }
+      else
+      {
+        cycles = 0;
+
+        sumAmp = 0;
+        sumPeriod = 0;
+      }
+    }
+
+    haveUpper = true;
+
+    lastUpper = now;
+
+    cycleMin = currentTemperature;
+    cycleMax = currentTemperature;
+
+    tuneLevel(false);
+  }
+  else
+  {
+    tuneLevel(true);
+  }
+}
+
+// =================================
+// BACA MAX6675 DENGAN RETRY & VALIDASI
+// =================================
+
+bool readThermocouple(
+  MAX6675 &tc,
+  uint8_t otherCS,
+  float lastValue,
+  float &result
+)
+{
+  for (int attempt = 0; attempt < TEMP_READ_RETRY; attempt++)
+  {
+    // Pastikan sensor lain tidak aktif.
+    digitalWrite(otherCS, HIGH);
+
+    int status = tc.read();
+    float t = tc.getCelsius();
+
+    bool valid =
+      status == 0 &&
+      isfinite(t) &&
+      t > TEMP_MIN_VALID &&
+      t < TEMP_MAX_VALID &&
+      (
+        !isfinite(lastValue) ||
+        fabsf(t - lastValue) <= TEMP_MAX_JUMP
+      );
+
+    if (valid)
+    {
+      result = t;
+
+      return true;
+    }
+
+    stepper.runSpeed();
+    delayMicroseconds(200);
+    stepper.runSpeed();
+  }
+
+  return false;
+}
+
+void readPIDTemperature()
+{
+  float t;
+
+  if (
+    readThermocouple(
+      thermoCouplePID,
+      TEMP_MONITOR_CS_PIN,
+      currentTemperature,
+      t
+    )
+  )
+  {
+    currentTemperature = t;
+    tempOK = true;
+    pidFailCount = 0;
+  }
+  else if (++pidFailCount >= TEMP_FAIL_LIMIT)
+  {
+    // Gagal 3 detik berturut-turut.
+    currentTemperature = NAN;
+    tempOK = false;
+  }
+  // Gagal < 3x: nilai terakhir tetap dipakai.
+}
+
+void readMonitorTemperature()
+{
+  float t;
+
+  if (
+    readThermocouple(
+      thermoCoupleMonitor,
+      TEMP_PID_CS_PIN,
+      monitorTemperature,
+      t
+    )
+  )
+  {
+    monitorTemperature = t;
+    monitorTempOK = true;
+    monitorFailCount = 0;
+  }
+  else if (++monitorFailCount >= TEMP_FAIL_LIMIT)
+  {
+    monitorTemperature = NAN;
+    monitorTempOK = false;
+  }
+}
+
+void readTemperature()
+{
+  unsigned long now = millis();
+
+  if (now - lastTemp < TEMP_INTERVAL)
+  {
+    return;
+  }
+
+  float dt = (now - lastTemp) * 0.001f;
+
+  readPIDTemperature();
+
+  lastTemp = millis();
+
+  if (!tempOK)
+  {
+    deactivateRelay();
+  }
+
+  stepper.runSpeed();
+
+  readMonitorTemperature();
+
+  stepper.runSpeed();
+
+  if (!temperatureFresh() || !systemRunning())
+  {
+    return;
+  }
+
+  if (mode == PID_RUN)
+  {
+    runPID(dt);
+
+    checkAutoTune();
+  }
+  else if (mode == TUNING)
+  {
+    runTune(millis());
+  }
+}
+
+// =================================
+// START / UPDATE TARGET
+// =================================
+
+void startSystem(float target)
+{
+  if (
+    returningToZero ||
+    !temperatureFresh() ||
+    !positionFresh() ||
+    target <= 0 ||
+    target > MAX_TARGET_C
+  )
+  {
+    return;
+  }
+
+  targetTemperature = target;
+
+  systemEnabled = true;
+  positionEnabled = true;
+
+  mode = PID_RUN;
+
+  resetPIDControl();
+
+  previousTemp = currentTemperature;
+
+  setHeat(
+    Kp * (targetTemperature - currentTemperature)
+  );
+
+  // Auto-tuning dijadwalkan otomatis.
+  autoTunePending =
+    targetTemperature + TUNE_MAX_EXCURSION <
+    TRIP_TEMP_C;
+
+  warmupStart = millis();
+
+  lastFirebase = millis() - FIREBASE_INTERVAL;
+}
+
+// =================================
+// APPLY RUN STATE (FIREBASE & LCD)
+// =================================
+
+// Return false kalau perintah ditolak (START saat homing).
+bool applyRunState(bool run, float target)
+{
+  bool wasNyala = commandIsNyala();
+
+  bool startRequest = run && target > 0;
+
+  // START tidak boleh saat stepper sedang homing.
+  if (startRequest && !wasNyala && returningToZero)
+  {
+    return false;
+  }
+
+  bool previousRequestedRun = requestedRun;
+
+  requestedRun = run;
+  requestedTarget = target;
+
+  bool nyala = commandIsNyala();
+
+  // Pin 12 mengikuti status nyala/stop.
+  digitalWrite(
+    RELAY_LAMPU,
+    nyala ? LAMPU_NYALA : LAMPU_STOP
+  );
+
+  // Relay & motor berubah: LCD disinkron ulang.
+  if (nyala != wasNyala)
+  {
+    requestLcdResync();
+  }
+
+  // Timer mulai saat STOP -> NYALA.
+  if (nyala && !wasNyala)
+  {
+    startTimer();
+  }
+
+  // STATE STOP
+  if (!nyala)
+  {
+    timerActive = false;
+
+    if (
+      systemRunning() ||
+      (previousRequestedRun && !returningToZero)
+    )
+    {
+      stopSystem(true);
+
+      lastFirebase = millis() - FIREBASE_INTERVAL;
+    }
+
+    return true;
+  }
+
+  // STATE NYALA
+  if (returningToZero)
+  {
+    return true;
+  }
+
+  if (!systemRunning())
+  {
+    startSystem(requestedTarget);
+
+    return true;
+  }
+
+  // Target berubah.
+  if (fabsf(targetTemperature - requestedTarget) > 0.001f)
+  {
+    startSystem(requestedTarget);
+  }
+
+  return true;
+}
+
+// Coba start ulang kalau status NYALA tapi sistem
+// belum jalan (misal sensor belum siap).
+void retryStart()
+{
+  if (
+    !commandIsNyala() ||
+    systemRunning() ||
+    returningToZero
+  )
+  {
+    return;
+  }
+
+  if (millis() - lastStartRetry < START_RETRY_INTERVAL)
+  {
+    return;
+  }
+
+  lastStartRetry = millis();
+
+  startSystem(requestedTarget);
+}
+
+// =================================
+// KIRIM PERUBAHAN LCD KE FIREBASE
+// =================================
+
+// Dipanggil setiap ada perubahan dari rotary encoder
+// (NYALA/STOP, target, speed, timer), saat timer habis,
+// dan saat START dari website ditolak karena homing.
+void pushLocalControl()
+{
+  localSeq = localSeq + 1;
+
+  // Telemetry juga langsung dikirim, tidak menunggu 2 detik.
+  lastFirebase = millis() - FIREBASE_INTERVAL;
+
+  if (!localQueue)
+  {
+    return;
+  }
+
+  LocalCommand cmd;
+
+  cmd.run = commandIsNyala();
+  cmd.target = uiTargetSetting;
+  cmd.motorSpeed = motorTargetPercent;
+  cmd.timerMinutes = timerSettingMin;
+  cmd.seq = localSeq;
+
+  xQueueOverwrite(localQueue, &cmd);
+}
+
+void lcdRefreshNow()
+{
+  lastLCD = millis() - LCD_INTERVAL;
+}
+
+// Timer habis: otomatis STOP dan kirim ke Firebase.
+void checkTimer()
+{
+  if (!timerActive)
+  {
+    return;
+  }
+
+  if (!commandIsNyala())
+  {
+    timerActive = false;
+
+    return;
+  }
+
+  if (timerRemainingMs() == 0)
+  {
+    timerActive = false;
+
+    applyRunState(false, 0.0f);
+
+    pushLocalControl();
+
+    lcdRefreshNow();
+  }
+}
+
+// =================================
+// APPLY FIREBASE COMMAND
+// =================================
+
+void applyFirebaseCommand()
+{
+  if (!controlQueue)
+  {
+    return;
+  }
+
+  CloudCommand command;
+
+  if (xQueueReceive(controlQueue, &command, 0) != pdTRUE)
+  {
+    return;
+  }
+
+  cloudCommandReceived = true;
+
+  lastCommandAt = command.receivedAt;
+
+  // Abaikan data Firebase yang dibaca sebelum
+  // perubahan terakhir dari LCD tersimpan.
+  if (command.seq < localSeq)
+  {
+    return;
+  }
+
+  if (command.motorSpeed >= 0)
+  {
+    motorTargetPercent = command.motorSpeed;
+  }
+
+  if (command.targetSetting > 0)
+  {
+    uiTargetSetting = command.targetSetting;
+  }
+
+  if (command.timerMinutes >= 0)
+  {
+    setTimerSetting(command.timerMinutes);
+  }
+
+  // START dari website saat homing ditolak,
+  // lalu state di Firebase dikembalikan ke stop.
+  if (!applyRunState(command.run, command.target))
+  {
+    pushLocalControl();
+  }
+}
+
+// =================================
+// ROTARY ENCODER
+// =================================
+
+void IRAM_ATTR encoderISR()
+{
+  static const int8_t table[16] =
+  {
+     0, -1,  1,  0,
+     1,  0,  0, -1,
+    -1,  0,  0,  1,
+     0,  1, -1,  0
+  };
+
+  uint8_t s =
+    (digitalRead(ENC_CLK_PIN) << 1) |
+    digitalRead(ENC_DT_PIN);
+
+  portENTER_CRITICAL_ISR(&encoderMux);
+
+  encoderState = ((encoderState << 2) | s) & 0x0F;
+  encoderCount += table[encoderState];
+
+  portEXIT_CRITICAL_ISR(&encoderMux);
+}
+
+void initEncoder()
+{
+  pinMode(ENC_CLK_PIN, INPUT_PULLUP);
+  pinMode(ENC_DT_PIN, INPUT_PULLUP);
+  pinMode(ENC_SW_PIN, INPUT_PULLUP);
+
+  encoderState =
+    (digitalRead(ENC_CLK_PIN) << 1) |
+    digitalRead(ENC_DT_PIN);
+
+  attachInterrupt(
+    digitalPinToInterrupt(ENC_CLK_PIN),
+    encoderISR,
+    CHANGE
+  );
+
+  attachInterrupt(
+    digitalPinToInterrupt(ENC_DT_PIN),
+    encoderISR,
+    CHANGE
+  );
+}
+
+// =================================
+// LCD MENU LOGIC
+// =================================
+
+void handleRotate(int detents)
+{
+  if (ENCODER_REVERSE)
+  {
+    detents = -detents;
+  }
+
+  if (!uiEditing)
+  {
+    // Pindah cursor.
+    uiCursor = constrain(
+      uiCursor + detents,
+      0,
+      UI_ITEM_COUNT - 1
+    );
+  }
+  else if (uiCursor == UI_TARGET)
+  {
+    uiEditValue = constrain(
+      uiEditValue + detents * UI_TARGET_STEP,
+      UI_TARGET_MIN,
+      (int)MAX_TARGET_C
+    );
+  }
+  else if (uiCursor == UI_SPEED)
+  {
+    uiEditValue = constrain(
+      uiEditValue + detents * UI_SPEED_STEP,
+      0,
+      100
+    );
+  }
+  else if (uiCursor == UI_TIMER)
+  {
+    uiEditValue = constrain(
+      uiEditValue + detents * UI_TIMER_STEP,
+      0,
+      UI_TIMER_MAX
+    );
+  }
+
+  lcdRefreshNow();
+}
+
+void handlePress()
+{
+  if (uiCursor == UI_STATUS)
+  {
+    // Toggle NYALA / STOP.
+    bool nyala = !commandIsNyala();
+
+    // Saat homing, tombol START diabaikan.
+    if (
+      applyRunState(
+        nyala,
+        nyala ? uiTargetSetting : 0.0f
+      )
+    )
+    {
+      pushLocalControl();
+    }
+  }
+  else if (uiCursor == UI_TARGET)
+  {
+    if (!uiEditing)
+    {
+      uiEditing = true;
+
+      uiEditValue = constrain(
+        (int)lroundf(uiTargetSetting),
+        UI_TARGET_MIN,
+        (int)MAX_TARGET_C
+      );
+    }
+    else
+    {
+      uiEditing = false;
+
+      uiTargetSetting = uiEditValue;
+
+      // Kalau sedang nyala, target langsung dipakai.
+      if (commandIsNyala())
+      {
+        applyRunState(true, uiTargetSetting);
+      }
+
+      pushLocalControl();
+    }
+  }
+  else if (uiCursor == UI_SPEED)
+  {
+    if (!uiEditing)
+    {
+      uiEditing = true;
+
+      uiEditValue = constrain(
+        (int)lroundf(motorTargetPercent),
+        0,
+        100
+      );
+    }
+    else
+    {
+      uiEditing = false;
+
+      motorTargetPercent = uiEditValue;
+
+      pushLocalControl();
+    }
+  }
+  else if (uiCursor == UI_TIMER)
+  {
+    if (!uiEditing)
+    {
+      uiEditing = true;
+
+      // Bulatkan ke kelipatan 5 menit terdekat.
+      int rounded =
+        ((timerSettingMin + UI_TIMER_STEP / 2) /
+          UI_TIMER_STEP) * UI_TIMER_STEP;
+
+      uiEditValue = constrain(rounded, 0, UI_TIMER_MAX);
+    }
+    else
+    {
+      uiEditing = false;
+
+      setTimerSetting(uiEditValue);
+
+      pushLocalControl();
+    }
+  }
+
+  lcdRefreshNow();
+}
+
+void handleEncoder()
+{
+  int32_t count;
+
+  portENTER_CRITICAL(&encoderMux);
+  count = encoderCount;
+  portEXIT_CRITICAL(&encoderMux);
+
+  int32_t detents =
+    (count - encoderLastCount) /
+    ENCODER_STEPS_PER_DETENT;
+
+  if (detents != 0)
+  {
+    encoderLastCount +=
+      detents * ENCODER_STEPS_PER_DETENT;
+
+    handleRotate((int)detents);
+  }
+}
+
+void handleButton()
+{
+  static bool lastStable = HIGH;
+  static bool lastRead = HIGH;
+  static unsigned long lastChange = 0;
+
+  bool reading = digitalRead(ENC_SW_PIN);
+
+  if (reading != lastRead)
+  {
+    lastRead = reading;
+    lastChange = millis();
+  }
+
+  if (
+    millis() - lastChange >= BUTTON_DEBOUNCE &&
+    reading != lastStable
+  )
+  {
+    lastStable = reading;
+
+    // Aksi saat tombol ditekan (LOW).
+    if (lastStable == LOW)
+    {
+      handlePress();
+    }
+  }
+}
+
+// =================================
+// LCD
+// =================================
+
+void formatNumber(
+  char *buffer,
+  size_t size,
+  float value,
+  int decimals
+)
+{
+  if (!isfinite(value))
+  {
+    snprintf(buffer, size, "--");
+
+    return;
+  }
+
+  snprintf(buffer, size, "%.*f", decimals, value);
+}
+
+void setLCDLine(int row, const char *text)
+{
+  if (row < 0 || row >= LCD_ROWS)
+  {
+    return;
+  }
+
+  memset(lcdDesired[row], ' ', LCD_COLUMNS);
+
+  size_t len = strlen(text);
+
+  if (len > LCD_COLUMNS)
+  {
+    len = LCD_COLUMNS;
+  }
+
+  memcpy(lcdDesired[row], text, len);
+
+  lcdDesired[row][LCD_COLUMNS] = '\0';
+}
+
+// Tampilan langsung (blocking), dipakai saat setup.
+void lcdShowMessage(
+  const char *l0,
+  const char *l1,
+  const char *l2,
+  const char *l3
+)
+{
+  if (!lcdReady)
+  {
+    return;
+  }
+
+  const char *lines[4] = { l0, l1, l2, l3 };
+
+  lcd.clear();
+
+  for (int row = 0; row < LCD_ROWS; row++)
+  {
+    lcd.setCursor(0, row);
+    lcd.print(lines[row]);
+  }
+}
+
+// '>' = dipilih, '*' = sedang diedit.
+char cursorChar(int item)
+{
+  if (uiCursor != item)
+  {
+    return ' ';
+  }
+
+  return uiEditing ? '*' : '>';
+}
+
+// Teks timer: setting (15m/OFF) atau sisa waktu (14:32).
+void formatTimer(char *buffer, size_t size)
+{
+  if (uiEditing && uiCursor == UI_TIMER)
+  {
+    if (uiEditValue == 0)
+    {
+      snprintf(buffer, size, "OFF");
+    }
+    else
+    {
+      snprintf(buffer, size, "%dm", uiEditValue);
+    }
+
+    return;
+  }
+
+  if (timerActive)
+  {
+    unsigned long sec = (timerRemainingMs() + 999UL) / 1000UL;
+    unsigned long minutes = sec / 60UL;
+
+    if (minutes > 99)
+    {
+      snprintf(buffer, size, "%lum", minutes);
+    }
+    else
+    {
+      snprintf(
+        buffer, size,
+        "%02lu:%02lu",
+        minutes,
+        sec % 60UL
+      );
+    }
+
+    return;
+  }
+
+  if (timerSettingMin == 0)
+  {
+    snprintf(buffer, size, "OFF");
+  }
+  else
+  {
+    snprintf(buffer, size, "%dm", timerSettingMin);
+  }
+}
+
+void updateLCD()
+{
+  if (!lcdReady)
+  {
+    return;
+  }
+
+  if (millis() - lastLCD < LCD_INTERVAL)
+  {
+    return;
+  }
+
+  lastLCD = millis();
+
+  char t1[12];
+  char t2[12];
+  char position[12];
+  char timerText[12];
+
+  char left[24];
+  char right[24];
+  char line[48];
+
+  formatNumber(
+    t1, sizeof(t1),
+    temperatureFresh() ? currentTemperature : NAN,
+    1
+  );
+
+  formatNumber(
+    t2, sizeof(t2),
+    monitorTempOK ? monitorTemperature : NAN,
+    1
+  );
+
+  formatNumber(
+    position, sizeof(position),
+    getPositionPercent(),
+    0
+  );
+
+  formatTimer(timerText, sizeof(timerText));
+
+  // Baris 1: Suhu 2 sensor + status cloud.
+  snprintf(
+    line, sizeof(line),
+    "T1:%-5s T2:%-5s %s",
+    t1,
+    t2,
+    cloudOnline() ? "ON" : "--"
+  );
+  setLCDLine(0, line);
+
+  // Baris 2: Status NYALA / STOP.
+  snprintf(
+    line, sizeof(line),
+    "%cStatus: %-5s %s",
+    cursorChar(UI_STATUS),
+    commandIsNyala() ? "NYALA" : "STOP",
+    getShortMode()
+  );
+  setLCDLine(1, line);
+
+  // Baris 3: Target suhu + posisi stepper.
+  snprintf(
+    left, sizeof(left),
+    "%cTarget: %dC",
+    cursorChar(UI_TARGET),
+    (uiEditing && uiCursor == UI_TARGET)
+      ? uiEditValue
+      : (int)lroundf(uiTargetSetting)
+  );
+
+  snprintf(
+    line, sizeof(line),
+    "%-14sP:%s%%",
+    left,
+    position
+  );
+  setLCDLine(2, line);
+
+  // Baris 4: Speed motor DC + timer.
+  snprintf(
+    left, sizeof(left),
+    "%cSpd:%d%%",
+    cursorChar(UI_SPEED),
+    (uiEditing && uiCursor == UI_SPEED)
+      ? uiEditValue
+      : (int)lroundf(motorTargetPercent)
+  );
+
+  snprintf(
+    right, sizeof(right),
+    "%cTmr:%s",
+    cursorChar(UI_TIMER),
+    timerText
+  );
+
+  snprintf(
+    line, sizeof(line),
+    "%-10s%s",
+    left,
+    right
+  );
+  setLCDLine(3, line);
+}
+
+void renderLCD()
+{
+  if (!lcdReady)
+  {
+    return;
+  }
+
+  if (millis() - lastLCDChar < LCD_CHAR_INTERVAL)
+  {
+    return;
+  }
+
+  lastLCDChar = millis();
+
+  // Update satu karakter yang berubah per interval.
+  for (int i = 0; i < 80; i++)
+  {
+    int index = (lcdCursorIndex + i) % 80;
+
+    int row = index / LCD_COLUMNS;
+    int col = index % LCD_COLUMNS;
+
+    if (lcdDesired[row][col] != lcdDisplayed[row][col])
+    {
+      lcd.setCursor(col, row);
+
+      lcd.write((uint8_t)lcdDesired[row][col]);
+
+      lcdDisplayed[row][col] = lcdDesired[row][col];
+
+      lcdCursorIndex = (index + 1) % 80;
+
+      return;
+    }
+  }
+}
+
+// =================================
+// LCD RESYNC (ANTI KARAKTER ANEH)
+// =================================
+
+void requestLcdResync()
+{
+  lcdResyncRequested = true;
+  lcdResyncRequestAt = millis();
+}
+
+// Kirim ulang urutan sinkron mode 4-bit HD44780,
+// lalu tulis ulang semua karakter.
+void lcdResync()
+{
+  if (!lcdReady)
+  {
+    return;
+  }
+
+  Wire.setClock(I2C_CLOCK_HZ);
+
+  lcd.command(0x33);          // sinkron nibble
+  delayMicroseconds(4500);
+
+  lcd.command(0x32);          // kembali ke mode 4-bit
+  delayMicroseconds(150);
+
+  lcd.command(0x28);          // 4-bit, 2 baris, font 5x8
+  lcd.command(0x0C);          // display ON, cursor OFF
+  lcd.command(0x06);          // kursor bergerak ke kanan
+
+  lcd.backlight();
+
+  // Paksa semua karakter ditulis ulang.
+  memset(lcdDisplayed, 0xFF, sizeof(lcdDisplayed));
+
+  for (int row = 0; row < LCD_ROWS; row++)
+  {
+    lcdDisplayed[row][LCD_COLUMNS] = '\0';
+  }
+
+  lcdCursorIndex = 0;
+
+  lastLcdResync = millis();
+}
+
+void checkLcdResync()
+{
+  if (!lcdReady)
+  {
+    return;
+  }
+
+  unsigned long now = millis();
+
+  bool afterSwitch =
+    lcdResyncRequested &&
+    now - lcdResyncRequestAt >= LCD_RESYNC_DELAY;
+
+  bool periodic =
+    now - lastLcdResync >= LCD_RESYNC_INTERVAL;
+
+  if (afterSwitch || periodic)
+  {
+    lcdResyncRequested = false;
+
+    lcdResync();
+  }
+}
+
+// =================================
+// COLLECT FIREBASE TELEMETRY
+// =================================
+
+void publishTelemetry()
+{
+  if (!firebaseQueue)
+  {
+    return;
+  }
+
+  if (millis() - lastFirebase < FIREBASE_INTERVAL)
+  {
+    return;
+  }
+
+  lastFirebase = millis();
+
+  Telemetry data = {};
+
+  data.target = targetTemperature;
+  data.requestedTarget = requestedTarget;
+
+  data.temperature1 =
+    temperatureFresh() ? currentTemperature : NAN;
+
+  data.temperature2 =
+    monitorTempOK ? monitorTemperature : NAN;
+
+  data.kp = Kp;
+  data.ki = Ki;
+  data.kd = Kd;
+
+  data.pidOutput = heatOutput;
+
+  data.motorPosition = getPositionPercent();
+
+  data.motorStep = stepper.currentPosition();
+
+  data.adsVoltage =
+    positionFresh() ? currentVoltage : NAN;
+
+  data.adsRaw =
+    positionFresh() ? currentRawADC : NAN;
+
+  data.targetVoltage = targetVoltage;
+
+  data.motorSpeedTarget = motorTargetPercent;
+  data.motorSpeedActual = motorCurrentPercent;
+
+  data.timerSetMinutes = timerSettingMin;
+  data.timerActive = timerActive;
+  data.timerRemainingSec =
+    (long)((timerRemainingMs() + 999UL) / 1000UL);
+
+  data.running = systemRunning();
+  data.requestedRun = requestedRun;
+  data.homing = returningToZero;
+
+  data.relay = relayActive;
+  data.ignitionRequest = ignitionRequest;
+
+  data.tuned = tuned;
+  data.pidSaved = pidSaved;
+
+  data.temperature1Valid = temperatureFresh();
+  data.temperature2Valid = monitorTempOK;
+  data.adsValid = positionFresh();
+
+  data.cycles = cycles;
+
+  snprintf(
+    data.modeName,
+    sizeof(data.modeName),
+    "%s",
+    getModeName()
+  );
+
+  xQueueOverwrite(firebaseQueue, &data);
+}
+
+// =================================
+// HTTPS REQUEST
+// =================================
+
+int httpsRequest(
+  const String &url,
+  const char *method,
+  const String &payload,
+  String &response
+)
+{
+  WiFiClientSecure client;
+
+  client.setCACert(FIREBASE_ROOT_CA);
+
+  client.setHandshakeTimeout(8);
+
+  HTTPClient http;
+
+  http.setConnectTimeout(3000);
+  http.setTimeout(5000);
+  http.setReuse(false);
+
+  if (!http.begin(client, url))
+  {
+    return -1;
+  }
+
+  http.addHeader("Content-Type", "application/json");
+
+  int code = -1;
+
+  if (strcmp(method, "GET") == 0)
+  {
+    code = http.GET();
+  }
+  else if (strcmp(method, "POST") == 0)
+  {
+    code = http.POST(payload);
+  }
+  else if (strcmp(method, "PUT") == 0)
+  {
+    code = http.PUT(payload);
+  }
+  else if (strcmp(method, "PATCH") == 0)
+  {
+    code = http.PATCH(payload);
+  }
+
+  if (code > 0)
+  {
+    response = http.getString();
+  }
+
+  http.end();
+
+  return code;
+}
+
+// =================================
+// FIREBASE AUTHENTICATION
+// =================================
+
+bool firebaseLogin(String &idToken)
+{
+  JsonDocument request;
+
+  request["email"] = USER_EMAIL;
+  request["password"] = USER_PASSWORD;
+  request["returnSecureToken"] = true;
+
+  String payload;
+
+  serializeJson(request, payload);
+
+  String url =
+    "https://identitytoolkit.googleapis.com/"
+    "v1/accounts:signInWithPassword?key=";
+
+  url += API_KEY;
+
+  String response;
+
+  int code = httpsRequest(url, "POST", payload, response);
+
+  if (code != 200)
+  {
+    return false;
+  }
+
+  JsonDocument result;
+
+  if (deserializeJson(result, response))
+  {
+    return false;
+  }
+
+  idToken = result["idToken"].as<String>();
+
+  return idToken.length() > 0;
+}
+
+// =================================
+// BUILD FIREBASE URL
+// =================================
+
+String firebaseURL(const char *path, const String &token)
+{
+  String url = DATABASE_URL;
+
+  url += path;
+  url += ".json?auth=";
+  url += token;
+
+  return url;
+}
+
+// =================================
+// INITIALIZE DEFAULT CONTROL
+// =================================
+
+int initializeControl(const String &token)
+{
+  // PATCH: hanya ubah state & target,
+  // motorSpeed dan timerMinutes tidak terhapus.
+  String payload =
+    "{\"state\":\"stop\","
+    "\"targetTemperature\":0}";
+
+  String response;
+
+  return httpsRequest(
+    firebaseURL(CONTROL_PATH, token),
+    "PATCH",
+    payload,
+    response
+  );
+}
+
+// =================================
+// KIRIM PERUBAHAN LCD KE FIREBASE
+// =================================
+
+int sendLocalControl(
+  const LocalCommand &cmd,
+  const String &token
+)
+{
+  JsonDocument doc;
+
+  doc["state"] = cmd.run ? "nyala" : "stop";
+  doc["targetTemperature"] = cmd.target;
+  doc["motorSpeed"] = cmd.motorSpeed;
+  doc["timerMinutes"] = cmd.timerMinutes;
+
+  String payload;
+
+  serializeJson(doc, payload);
+
+  String response;
+
+  return httpsRequest(
+    firebaseURL(CONTROL_PATH, token),
+    "PATCH",
+    payload,
+    response
+  );
+}
+
+// =================================
+// READ CONTROL FROM FIREBASE
+// =================================
+
+int readFirebaseControl(const String &token)
+{
+  // Catat versi sinkron sebelum membaca.
+  uint32_t seqAtStart = syncedSeq;
+
+  String response;
+
+  int code = httpsRequest(
+    firebaseURL(CONTROL_PATH, token),
+    "GET",
+    "",
+    response
+  );
+
+  if (code != 200)
+  {
+    return code;
+  }
+
+  JsonDocument doc;
+
+  if (deserializeJson(doc, response))
+  {
+    return -2;
+  }
+
+  const char *state = doc["state"] | "";
+
+  CloudCommand command = {};
+
+  command.seq = seqAtStart;
+
+  // Speed motor DC (opsional, 0-100%).
+  command.motorSpeed = -1.0f;
+
+  if (doc["motorSpeed"].is<float>())
+  {
+    float speed = doc["motorSpeed"].as<float>();
+
+    if (isfinite(speed) && speed >= 0 && speed <= 100)
+    {
+      command.motorSpeed = speed;
+    }
+  }
+
+  // Timer dalam menit (opsional, 0 = OFF).
+  command.timerMinutes = -1;
+
+  if (doc["timerMinutes"].is<float>())
+  {
+    float minutes = doc["timerMinutes"].as<float>();
+
+    if (
+      isfinite(minutes) &&
+      minutes >= 0 &&
+      minutes <= UI_TIMER_MAX
+    )
+    {
+      command.timerMinutes = (int)lroundf(minutes);
+    }
+  }
+
+  // Setting target untuk tampilan LCD.
+  command.targetSetting = -1.0f;
+
+  if (doc["targetTemperature"].is<float>())
+  {
+    float t = doc["targetTemperature"].as<float>();
+
+    if (isfinite(t) && t > 0 && t <= MAX_TARGET_C)
+    {
+      command.targetSetting = t;
+    }
+  }
+
+  if (strcmp(state, "stop") == 0)
+  {
+    command.run = false;
+    command.target = 0;
+  }
+  else if (strcmp(state, "nyala") == 0)
+  {
+    if (!doc["targetTemperature"].is<float>())
+    {
+      return -3;
+    }
+
+    float target =
+      doc["targetTemperature"].as<float>();
+
+    if (
+      !isfinite(target) ||
+      target < 0 ||
+      target > MAX_TARGET_C
+    )
+    {
+      return -3;
+    }
+
+    command.run = true;
+    command.target = target;
+  }
+  else
+  {
+    return -3;
+  }
+
+  command.receivedAt = millis();
+
+  xQueueOverwrite(controlQueue, &command);
+
+  return code;
+}
+
+// =================================
+// CREATE TELEMETRY JSON
+// =================================
+
+void setJsonFloat(
+  JsonObject object,
+  const char *key,
+  float value
+)
+{
+  if (isfinite(value))
+  {
+    object[key] = value;
+  }
+  else
+  {
+    object[key] = nullptr;
+  }
+}
+
+String createFirebasePayload(const Telemetry &data)
+{
+  JsonDocument doc;
+
+  // SETTINGS
+  JsonObject settings =
+    doc["settings"].to<JsonObject>();
+
+  settings["targetTemperature"] = data.target;
+  settings["requestedTarget"] = data.requestedTarget;
+  settings["maxOpenPercent"] = MAX_OPEN_PERCENT;
+
+  // TEMPERATURE
+  JsonObject temperature =
+    doc["temperature"].to<JsonObject>();
+
+  setJsonFloat(temperature, "sensor1", data.temperature1);
+  setJsonFloat(temperature, "sensor2", data.temperature2);
+
+  temperature["sensor1Valid"] = data.temperature1Valid;
+  temperature["sensor2Valid"] = data.temperature2Valid;
+
+  // SYSTEM
+  JsonObject system =
+    doc["system"].to<JsonObject>();
+
+  system["state"] = data.running ? "nyala" : "stop";
+  system["requestedState"] = data.requestedRun ? "nyala" : "stop";
+  system["mode"] = data.modeName;
+  system["homing"] = data.homing;
+  system["relay"] = data.relay;
+  system["ignitionRequest"] = data.ignitionRequest;
+  system["fault"] = "";
+
+  // PID
+  JsonObject pid =
+    doc["pid"].to<JsonObject>();
+
+  pid["kp"] = data.kp;
+  pid["ki"] = data.ki;
+  pid["kd"] = data.kd;
+  pid["output"] = data.pidOutput;
+  pid["tuned"] = data.tuned;
+  pid["saved"] = data.pidSaved;
+  pid["cycles"] = data.cycles;
+
+  // STEPPER
+  JsonObject motor =
+    doc["motor"].to<JsonObject>();
+
+  setJsonFloat(motor, "position", data.motorPosition);
+
+  motor["step"] = data.motorStep;
+
+  // MOTOR DC
+  JsonObject dcMotor =
+    doc["dcMotor"].to<JsonObject>();
+
+  dcMotor["targetSpeed"] = data.motorSpeedTarget;
+  dcMotor["speed"] = data.motorSpeedActual;
+  dcMotor["running"] = data.motorSpeedActual > 0.0f;
+
+  // TIMER
+  JsonObject timer =
+    doc["timer"].to<JsonObject>();
+
+  timer["setMinutes"] = data.timerSetMinutes;
+  timer["active"] = data.timerActive;
+  timer["remainingSeconds"] = data.timerRemainingSec;
+
+  // ADS1115
+  JsonObject adc =
+    doc["ads1115"].to<JsonObject>();
+
+  setJsonFloat(adc, "voltage", data.adsVoltage);
+  setJsonFloat(adc, "raw", data.adsRaw);
+  setJsonFloat(adc, "targetVoltage", data.targetVoltage);
+
+  adc["valid"] = data.adsValid;
+
+  // SERVER TIMESTAMP
+  doc["updatedAt"][".sv"] = "timestamp";
+
+  String payload;
+
+  serializeJson(doc, payload);
+
+  return payload;
+}
+
+int sendFirebaseData(
+  const Telemetry &data,
+  const String &token
+)
+{
+  String payload = createFirebasePayload(data);
+
+  String response;
+
+  return httpsRequest(
+    firebaseURL(TELEMETRY_PATH, token),
+    "PUT",
+    payload,
+    response
+  );
+}
+
+// =================================
+// KONEKSI AWAL (BLOCKING DI SETUP)
+// =================================
+
+// Dipanggil WiFiManager saat portal setup dibuka.
+void onPortalStart(WiFiManager *manager)
+{
+  char ssidLine[21];
+  char passLine[21];
+
+  snprintf(ssidLine, sizeof(ssidLine), "SSID:%s", WIFI_AP_NAME);
+  snprintf(passLine, sizeof(passLine), "Pass:%s", WIFI_AP_PASSWORD);
+
+  lcdShowMessage(
+    "Setup WiFi",
+    ssidLine,
+    passLine,
+    "IP:192.168.4.1"
+  );
+}
+
+// Tunggu sampai WiFi tersambung (WiFi tersimpan / portal).
+void connectWiFiBlocking()
+{
+  while (WiFi.status() != WL_CONNECTED)
+  {
+    lcdShowMessage(
+      "ROASTING KOPI",
+      "Menghubungkan WiFi..",
+      "",
+      ""
+    );
+
+    if (wm.autoConnect(WIFI_AP_NAME, WIFI_AP_PASSWORD))
+    {
+      break;
+    }
+
+    lcdShowMessage(
+      "ROASTING KOPI",
+      "WiFi gagal",
+      "Mencoba lagi...",
+      ""
+    );
+
+    delay(SETUP_RETRY_DELAY);
+  }
+
+  WiFi.setAutoReconnect(true);
+}
+
+// Semua fungsi baru jalan setelah WiFi + Firebase OK.
+void connectWiFiAndFirebase()
+{
+  WiFi.mode(WIFI_STA);
+
+  wm.setDebugOutput(false);
+  wm.setConnectTimeout(15);
+  wm.setConfigPortalTimeout(WIFI_PORTAL_TIMEOUT_S);
+  wm.setAPCallback(onPortalStart);
+
+  // 1. WIFI
+  connectWiFiBlocking();
+
+  char ipLine[21];
+
+  snprintf(
+    ipLine, sizeof(ipLine),
+    "IP:%s",
+    WiFi.localIP().toString().c_str()
+  );
+
+  // 2. SINKRON WAKTU (WAJIB UNTUK HTTPS)
+  lcdShowMessage(
+    "ROASTING KOPI",
+    "WiFi OK",
+    ipLine,
+    "Sinkron waktu..."
+  );
+
+  configTime(
+    0,
+    0,
+    "time.google.com",
+    "pool.ntp.org",
+    "time.cloudflare.com"
+  );
+
+  struct tm timeInfo;
+
+  while (
+    !getLocalTime(&timeInfo, 10000) ||
+    time(nullptr) < 1700000000
+  )
+  {
+    if (WiFi.status() != WL_CONNECTED)
+    {
+      connectWiFiBlocking();
+    }
+
+    lcdShowMessage(
+      "ROASTING KOPI",
+      "WiFi OK",
+      ipLine,
+      "Sinkron waktu ulang"
+    );
+
+    delay(1000);
+  }
+
+  // 3. LOGIN FIREBASE + RESET KONTROL
+  for (;;)
+  {
+    if (WiFi.status() != WL_CONNECTED)
+    {
+      connectWiFiBlocking();
+    }
+
+    lcdShowMessage(
+      "ROASTING KOPI",
+      "WiFi OK",
+      "Login Firebase...",
+      ""
+    );
+
+    if (firebaseLogin(setupIdToken))
+    {
+      lcdShowMessage(
+        "ROASTING KOPI",
+        "WiFi OK",
+        "Firebase login OK",
+        "Sinkron kontrol..."
+      );
+
+      int code = initializeControl(setupIdToken);
+
+      if (code >= 200 && code < 300)
+      {
+        break;
+      }
+    }
+
+    lcdShowMessage(
+      "ROASTING KOPI",
+      "Firebase gagal",
+      "Mencoba lagi...",
+      ""
+    );
+
+    delay(SETUP_RETRY_DELAY);
+  }
+
+  setupTokenTime = millis();
+
+  lcdShowMessage(
+    "ROASTING KOPI",
+    "WiFi OK",
+    "Firebase OK",
+    "Memulai sistem..."
+  );
+
+  delay(800);
+}
+
+// =================================
+// WIFI & FIREBASE TASK
+// =================================
+
+void networkTask(void *parameter)
+{
+  // Lanjutkan dari koneksi yang sudah dibuat di setup.
+  String idToken = setupIdToken;
+
+  unsigned long tokenTime = setupTokenTime;
+  unsigned long lastControlRead = 0;
+  unsigned long lastUpload = 0;
+
+  bool timeConfigured = true;
+  bool controlInitialized = true;
+  bool wifiEverConnected = true;
+
+  bool localPending = false;
+  LocalCommand pendingLocal;
+
+  Telemetry data;
+
+  for (;;)
+  {
+    // Ambil perubahan terbaru dari LCD (kalau ada).
+    LocalCommand incoming;
+
+    if (xQueueReceive(localQueue, &incoming, 0) == pdTRUE)
+    {
+      pendingLocal = incoming;
+      localPending = true;
+    }
+
+    // WIFI CONNECTION
+    if (WiFi.status() != WL_CONNECTED)
+    {
+      idToken = "";
+
+      timeConfigured = false;
+
+      // Tunggu reconnect otomatis dulu.
+      if (wifiEverConnected)
+      {
+        unsigned long waitStart = millis();
+
+        while (
+          WiFi.status() != WL_CONNECTED &&
+          millis() - waitStart < WIFI_RECONNECT_WAIT
+        )
+        {
+          vTaskDelay(pdMS_TO_TICKS(500));
+        }
+      }
+
+      // Masih belum tersambung: coba WiFi tersimpan,
+      // kalau gagal baru buka portal "RoastingKopi".
+      if (WiFi.status() != WL_CONNECTED)
+      {
+        bool connected = wm.autoConnect(
+          WIFI_AP_NAME,
+          WIFI_AP_PASSWORD
+        );
+
+        if (!connected)
+        {
+          vTaskDelay(pdMS_TO_TICKS(5000));
+
+          continue;
+        }
+      }
+
+      wifiEverConnected = true;
+
+      WiFi.setAutoReconnect(true);
+    }
+
+    // NTP FOR TLS
+    if (!timeConfigured)
+    {
+      configTime(
+        0,
+        0,
+        "time.google.com",
+        "pool.ntp.org",
+        "time.cloudflare.com"
+      );
+
+      struct tm timeInfo;
+
+      if (!getLocalTime(&timeInfo, 10000))
+      {
+        vTaskDelay(pdMS_TO_TICKS(2000));
+
+        continue;
+      }
+
+      timeConfigured = true;
+    }
+
+    if (time(nullptr) < 1700000000)
+    {
+      vTaskDelay(pdMS_TO_TICKS(1000));
+
+      continue;
+    }
+
+    // FIREBASE LOGIN
+    if (
+      idToken.length() == 0 ||
+      millis() - tokenTime >= TOKEN_REFRESH_INTERVAL
+    )
+    {
+      idToken = "";
+
+      if (!firebaseLogin(idToken))
+      {
+        vTaskDelay(pdMS_TO_TICKS(10000));
+
+        continue;
+      }
+
+      tokenTime = millis();
+    }
+
+    // DEFAULT CONTROL ON BOOT
+    if (!controlInitialized)
+    {
+      int code = initializeControl(idToken);
+
+      if (code >= 200 && code < 300)
+      {
+        controlInitialized = true;
+      }
+      else
+      {
+        if (code == 401)
+        {
+          idToken = "";
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(3000));
+
+        continue;
+      }
+    }
+
+    // KIRIM PERUBAHAN DARI LCD / ROTARY ENCODER
+    if (localPending)
+    {
+      int code = sendLocalControl(pendingLocal, idToken);
+
+      if (code >= 200 && code < 300)
+      {
+        syncedSeq = pendingLocal.seq;
+        localPending = false;
+      }
+      else
+      {
+        if (code == 401)
+        {
+          idToken = "";
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(1000));
+
+        continue;
+      }
+    }
+
+    // READ FIREBASE CONTROL
+    if (millis() - lastControlRead >= CONTROL_INTERVAL)
+    {
+      lastControlRead = millis();
+
+      int code = readFirebaseControl(idToken);
+
+      if (code == 401)
+      {
+        idToken = "";
+
+        continue;
+      }
+
+      if (code != 200)
+      {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+
+        continue;
+      }
+    }
+
+    // UPLOAD TELEMETRY
+    if (millis() - lastUpload >= FIREBASE_INTERVAL)
+    {
+      lastUpload = millis();
+
+      if (xQueueReceive(firebaseQueue, &data, 0) == pdTRUE)
+      {
+        int code = sendFirebaseData(data, idToken);
+
+        if (code == 401)
+        {
+          idToken = "";
+        }
+      }
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+
+// =================================
+// SETUP
+// =================================
+
+void setup()
+{
+  // OUTPUT AMAN DULU: motor DC mati, relay off.
+  initMotor();
+
+  pinMode(RELAY_LAMPU, OUTPUT);
+  digitalWrite(RELAY_LAMPU, LOW);
+
+  digitalWrite(RELAY_PIN, RELAY_OFF);
+  pinMode(RELAY_PIN, OUTPUT);
+  deactivateRelay();
+
+  // EEPROM
+  eepromReady = EEPROM.begin(sizeof(PIDRecord));
+
+  if (eepromReady)
+  {
+    loadPID();
+  }
+
+  // STEPPER (diam)
+  stepper.setMaxSpeed(MAX_SPEED);
+  stepper.setSpeed(0);
+  stepper.setCurrentPosition(0);
+
+  // I2C
+  Wire.begin(ADS_SDA, ADS_SCL);
+  Wire.setClock(I2C_CLOCK_HZ);
+  Wire.setTimeOut(20);
+
+  // LCD
+  Wire.beginTransmission(LCD_ADDRESS);
+
+  lcdReady = Wire.endTransmission() == 0;
+
+  if (lcdReady)
+  {
+    lcd.init();
+    lcd.backlight();
+    lcd.clear();
+  }
+
+  Wire.setClock(I2C_CLOCK_HZ);
+  Wire.setTimeOut(20);
+
+  // =================================
+  // TUNGGU WIFI + FIREBASE TERSAMBUNG
+  // =================================
+
+  connectWiFiAndFirebase();
+
+  // =================================
+  // SETELAH TERSAMBUNG, SEMUA FUNGSI DIMULAI
+  // =================================
+
+  // LCD: siapkan buffer untuk tampilan menu.
+  if (lcdReady)
+  {
+    lcd.clear();
+
+    memset(lcdDesired, ' ', sizeof(lcdDesired));
+    memset(lcdDisplayed, ' ', sizeof(lcdDisplayed));
+
+    for (int row = 0; row < LCD_ROWS; row++)
+    {
+      lcdDesired[row][LCD_COLUMNS] = '\0';
+      lcdDisplayed[row][LCD_COLUMNS] = '\0';
+    }
+
+    lastLcdResync = millis();
+  }
+
+  // ROTARY ENCODER
+  initEncoder();
+
+  // DUAL MAX6675
+  pinMode(TEMP_PID_CS_PIN, OUTPUT);
+  pinMode(TEMP_MONITOR_CS_PIN, OUTPUT);
+
+  digitalWrite(TEMP_PID_CS_PIN, HIGH);
+  digitalWrite(TEMP_MONITOR_CS_PIN, HIGH);
+
+  thermoCouplePID.begin();
+  thermoCoupleMonitor.begin();
+
+  // Offset hanya untuk sensor PID (CS26).
+  thermoCouplePID.setOffset(TEMP_PID_OFFSET);
+
+  thermoCouplePID.setSWSPIdelay(2);
+  thermoCoupleMonitor.setSWSPIdelay(2);
+
+  // Pull-up di SO: gagal baca jadi 0xFFFF, bukan 0 C.
+  pinMode(TEMP_DATA_PIN, INPUT_PULLUP);
+
+  digitalWrite(TEMP_PID_CS_PIN, HIGH);
+  digitalWrite(TEMP_MONITOR_CS_PIN, HIGH);
+
+  // DEFAULT SYSTEM
+  systemEnabled = false;
+  requestedRun = false;
+  requestedTarget = 0;
+  targetTemperature = 0;
+  heatOutput = 0;
+  targetVoltage = MIN_VOLTAGE;
+  positionEnabled = false;
+  returningToZero = false;
+  ignitionRequest = false;
+
+  // QUEUE
+  controlQueue = xQueueCreate(1, sizeof(CloudCommand));
+  firebaseQueue = xQueueCreate(1, sizeof(Telemetry));
+  localQueue = xQueueCreate(1, sizeof(LocalCommand));
+
+  // NETWORK TASK CORE 0
+  if (controlQueue && firebaseQueue && localQueue)
+  {
+    xTaskCreatePinnedToCore(
+      networkTask,
+      "NetworkTask",
+      12288,
+      nullptr,
+      1,
+      nullptr,
+      0
+    );
+  }
+
+  // ADS1115
+  adsOK = beginADS();
+
+  lastADSRetry = millis();
+
+  lastTemp = millis();
+
+  lcdRefreshNow();
+}
+
+// =================================
+// MAIN LOOP CORE 1
+// =================================
+
+void loop()
+{
+  applyFirebaseCommand();
+
+  // Input rotary encoder.
+  handleEncoder();
+  handleButton();
+
+  // Timer habis -> otomatis STOP.
+  checkTimer();
+
+  controlRelay();
+
+  stepper.runSpeed();
+
+  // Baca feedback ADS1115.
+  readPosition();
+
+  stepper.runSpeed();
+
+  // Baca dua MAX6675, jalankan PID dan auto-tuning.
+  readTemperature();
+
+  stepper.runSpeed();
+
+  // Start ulang kalau NYALA tapi belum jalan.
+  retryStart();
+
+  // Kontrol posisi stepper.
+  controlPosition();
+
+  stepper.runSpeed();
+
+  controlRelay();
+
+  // Update LCD.
+  updateLCD();
+
+  stepper.runSpeed();
+
+  renderLCD();
+
+  // Sinkron ulang LCD (anti karakter aneh).
+  checkLcdResync();
+
+  stepper.runSpeed();
+
+  // Soft start / soft stop motor DC.
+  updateMotor();
+
+  stepper.runSpeed();
+
+  // Kirim snapshot ke task jaringan.
+  publishTelemetry();
+}
