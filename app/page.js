@@ -14,6 +14,7 @@ const format = (value, formatter = number) => Number.isFinite(value) ? formatter
 const MAX_TARGET = 250;
 
 const roastModes = [
+  { key: 'warmup', name: 'Warmup' },
   { key: 'light', name: 'Light roast' },
   { key: 'medium', name: 'Medium roast' },
   { key: 'dark', name: 'Dark roast' },
@@ -372,7 +373,7 @@ export default function Dashboard() {
                   <button type="submit" disabled={modeDisabled}>Terapkan mode</button>
                 </form>
                 <p className="control-hint" id="mode-hint">
-                  {modeBlocker ?? 'Light, Medium, dan Dark memakai suhu preset. Autotune dan Custom memakai suhu yang kamu isi. Mode hanya bisa diganti saat Stop dan homing selesai.'}
+                  {modeBlocker ?? 'Warmup, Light, Medium, dan Dark memakai suhu preset. Autotune dan Custom memakai suhu yang kamu isi. Mode hanya bisa diganti saat Stop dan homing selesai.'}
                 </p>
               </div>
 

@@ -124,10 +124,9 @@ button { cursor: pointer; }
   margin-block: -.36rem;
 }
 .axis-x { grid-column: 2; display: flex; justify-content: space-between; }
-.chart-scroll { grid-column: 2; display: grid; grid-template-rows: minmax(0, 1fr) auto; gap: 6px; min-height: 0; overflow-x: auto; overflow-y: hidden; }
+.chart-scroll { grid-column: 2; display: grid; grid-template-rows: minmax(0, 1fr) auto; gap: 6px; min-height: 0; overflow-x: auto; overflow-y: hidden; will-change: scroll-position; }
 .plot {
   display: block;
-  contain: size;
   height: 100%;
   min-height: 0;
   overflow: visible;

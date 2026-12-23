@@ -17,8 +17,8 @@ let stopSentAt = 0;
 const MAX_TARGET = 250;
 
 // Nama mode di firmware (telemetri) -> nama mode di Firebase control.
-const ROAST_MODES = ['light', 'medium', 'dark', 'autotune', 'custom'];
-const FIRMWARE_MODE = { LIGHT: 'light', MEDIUM: 'medium', DARK: 'dark', AUTO: 'autotune', AUTOTUNE: 'autotune', CUSTOM: 'custom' };
+const ROAST_MODES = ['warmup', 'light', 'medium', 'dark', 'autotune', 'custom'];
+const FIRMWARE_MODE = { WARMUP: 'warmup', LIGHT: 'light', MEDIUM: 'medium', DARK: 'dark', AUTO: 'autotune', AUTOTUNE: 'autotune', CUSTOM: 'custom' };
 const CHOOSE_TEMP = ['autotune', 'custom'];
 
 function reply(body, status = 200) {
@@ -118,6 +118,7 @@ function parseRoast(roast) {
     timerEnabled: roast.timerEnabled !== false,
     tuneStatus: typeof roast.tuneStatus === 'string' ? roast.tuneStatus : null,
     presets: {
+      warmup: numberOrNull(roast.presets?.warmup),
       light: numberOrNull(roast.presets?.light),
       medium: numberOrNull(roast.presets?.medium),
       dark: numberOrNull(roast.presets?.dark),
@@ -238,7 +239,7 @@ export async function POST(request) {
   }
   if (modeOnly) {
     if (!ROAST_MODES.includes(roastMode)) {
-      return reply({ error: 'Pilih mode Light, Medium, Dark, Autotune, atau Custom.' }, 400);
+      return reply({ error: 'Pilih mode Warmup, Light, Medium, Dark, Autotune, atau Custom.' }, 400);
     }
     if (CHOOSE_TEMP.includes(roastMode) && !validTarget(modeTemperature)) {
       return reply({ error: `Suhu mode ${roastMode === 'custom' ? 'Custom' : 'Autotune'} harus di atas 0 °C dan maksimal ${MAX_TARGET} °C.` }, 400);
