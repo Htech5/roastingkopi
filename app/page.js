@@ -243,6 +243,14 @@ export default function Dashboard() {
   const modeDisabled = sending || !online || !roast || !!modeBlocker;
   const presetTemp = key => roast?.presets?.[key];
 
+  // Ikut rentang yang sedang difilter; kalau tidak ada filter, semua data ikut terdownload.
+  function downloadUrl() {
+    const query = new URLSearchParams({ format: 'xlsx' });
+    if (filterFrom) query.set('from', toJakartaIso(filterFrom));
+    if (filterTo) query.set('to', toJakartaIso(filterTo));
+    return `/api/readings?${query}`;
+  }
+
   function stepTimer(direction) {
     const input = timerField.current;
     if (direction > 0) input.stepUp();
@@ -462,6 +470,7 @@ export default function Dashboard() {
             {(filterFrom || filterTo) && <button type="button" onClick={() => { setFilterFrom(''); setFilterTo(''); }}>Reset filter</button>}
             <button type="button" disabled={!selected.size} onClick={() => deleteRows([...selected])}>Hapus terpilih ({selected.size})</button>
             <button type="button" disabled={!rows.length} onClick={() => { if (confirm(`Hapus semua ${rows.length} pembacaan yang tampil?`)) deleteRows(rows.map(row => row.id)); }}>Hapus semua ({rows.length})</button>
+            <a aria-disabled={!rows.length} href={rows.length ? downloadUrl() : undefined}>Download Excel</a>
             {logStatus && <span className="control-result" role="status">{logStatus}</span>}
           </div>
           <div className="table-wrap" tabIndex={0} role="region" aria-label="Riwayat pembacaan sensor">
