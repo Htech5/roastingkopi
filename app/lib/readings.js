@@ -40,13 +40,13 @@ export async function insertReading(reading) {
   `;
 }
 
-// `from`/`to` ialah tanggal (YYYY-MM-DD) dari filter di dashboard, opsional.
+// `from`/`to` ialah timestamp ISO (dengan offset waktu) dari filter di dashboard, opsional.
 export async function listReadings({ from, to, limit = 1000 } = {}) {
   await ensureSchema();
   const rows = await sql`
     SELECT * FROM readings
-    WHERE (${from ?? null}::date IS NULL OR ts >= ${from ?? null}::date)
-      AND (${to ?? null}::date IS NULL OR ts < (${to ?? null}::date + interval '1 day'))
+    WHERE (${from ?? null}::timestamptz IS NULL OR ts >= ${from ?? null}::timestamptz)
+      AND (${to ?? null}::timestamptz IS NULL OR ts <= ${to ?? null}::timestamptz)
     ORDER BY ts DESC
     LIMIT ${limit}
   `;

@@ -29,6 +29,13 @@ const tuneStatusName = {
   TUNED: 'Sudah ter-tuning',
 };
 
+// Input datetime-local tidak bawa zona waktu; anggap sebagai jam Jakarta (WIB, UTC+7)
+// supaya sama dengan jam yang ditampilkan di seluruh dashboard.
+function toJakartaIso(value) {
+  if (!value) return '';
+  return `${value.length === 16 ? `${value}:00` : value}+07:00`;
+}
+
 function formatCountdown(seconds) {
   const minutes = Math.floor(seconds / 60);
   return `${String(minutes).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
@@ -53,15 +60,17 @@ function rate(current, previous) {
 }
 
 // Lebar plot tumbuh sesuai jumlah titik data supaya grafik lama tetap bisa di-scroll ke kanan.
-const PX_PER_POINT = 6;
+// pxPerPoint diatur lewat slider "Skala grafik": makin besar, makin renggang titiknya (detail per detik kelihatan).
+const MIN_PX_PER_POINT = 2;
+const MAX_PX_PER_POINT = 40;
 
-function Chart({ title, series, rows, unit, step, maximum = 0, primary = false }) {
+function Chart({ title, series, rows, unit, step, maximum = 0, primary = false, pxPerPoint }) {
   const values = rows.flatMap(row => series.map(({ key }) => row[key])).filter(Number.isFinite);
   const low = Math.floor(Math.min(0, ...values) / step) * step;
   const high = Math.max(maximum, low + step, Math.ceil(Math.max(0, ...values) / step) * step);
   const first = Date.parse(rows[0]?.timestamp);
   const last = Date.parse(rows.at(-1)?.timestamp);
-  const width = Math.max(400, rows.length * PX_PER_POINT);
+  const width = Math.max(400, rows.length * pxPerPoint);
   const ticks = [0, 0.25, 0.5, 0.75, 1];
   const x = timestamp => last > first ? (Date.parse(timestamp) - first) / (last - first) * width : 0;
   const y = value => (high - value) / (high - low) * 160;
@@ -113,6 +122,7 @@ export default function Dashboard() {
   const [readings, setReadings] = useState([]);
   const [filterFrom, setFilterFrom] = useState('');
   const [filterTo, setFilterTo] = useState('');
+  const [pxPerPoint, setPxPerPoint] = useState(6);
   const [selected, setSelected] = useState(() => new Set());
   const [logStatus, setLogStatus] = useState('');
   const [connection, setConnection] = useState('Memeriksa server');
@@ -170,8 +180,8 @@ export default function Dashboard() {
 
   async function refreshReadings(signal) {
     const query = new URLSearchParams();
-    if (filterFrom) query.set('from', filterFrom);
-    if (filterTo) query.set('to', filterTo);
+    if (filterFrom) query.set('from', toJakartaIso(filterFrom));
+    if (filterTo) query.set('to', toJakartaIso(filterTo));
     try {
       const response = await fetch(`/api/readings?${query}`, { cache: 'no-store', signal });
       const data = await response.json();
@@ -331,8 +341,17 @@ export default function Dashboard() {
           </div>)}</dl>
         </section>
 
+        <div className="log-toolbar" role="group" aria-label="Skala grafik">
+          <span>Skala grafik</span>
+          <button type="button" onClick={() => setPxPerPoint(value => Math.max(MIN_PX_PER_POINT, value - 2))} disabled={pxPerPoint <= MIN_PX_PER_POINT} aria-label="Perkecil grafik">−</button>
+          <input type="range" min={MIN_PX_PER_POINT} max={MAX_PX_PER_POINT} step="2" value={pxPerPoint}
+            onChange={event => setPxPerPoint(Number(event.target.value))} aria-label="Skala grafik" />
+          <button type="button" onClick={() => setPxPerPoint(value => Math.min(MAX_PX_PER_POINT, value + 2))} disabled={pxPerPoint >= MAX_PX_PER_POINT} aria-label="Perbesar grafik">+</button>
+          <span>{pxPerPoint}px/titik</span>
+        </div>
+
         <div className="workbench" id="grafik">
-          <Chart title="Profil suhu" series={metrics.slice(0, 2)} rows={rows} unit="°C" step={40} primary />
+          <Chart title="Profil suhu" series={metrics.slice(0, 2)} rows={rows} unit="°C" step={40} pxPerPoint={pxPerPoint} primary />
 
           <section className="panel control" aria-labelledby="control-title">
             <div className="section-head"><h2 id="control-title">Kontrol ESP32</h2><span>{online ? 'Terhubung' : 'Offline'}</span></div>
@@ -430,18 +449,19 @@ export default function Dashboard() {
         </div>
 
         <section className="charts" aria-label="Grafik sensor tambahan">
-          <Chart title="Laju kenaikan suhu" series={metrics.slice(2)} rows={rows} unit="°C/mnt" step={5} />
-          <Chart title="Posisi stepper dan PWM motor DC" series={[stepper, dcMotor]} rows={rows} unit="%" step={25} maximum={100} />
-          <Chart title="Pembacaan raw ADS1115" series={[raw]} rows={rows} unit="count" step={2000} />
+          <Chart title="Laju kenaikan suhu" series={metrics.slice(2)} rows={rows} unit="°C/mnt" step={5} pxPerPoint={pxPerPoint} />
+          <Chart title="Posisi stepper dan PWM motor DC" series={[stepper, dcMotor]} rows={rows} unit="%" step={25} maximum={100} pxPerPoint={pxPerPoint} />
+          <Chart title="Pembacaan raw ADS1115" series={[raw]} rows={rows} unit="count" step={2000} pxPerPoint={pxPerPoint} />
         </section>
 
         <section className="panel" id="logger" aria-labelledby="log-title">
           <div className="section-head"><h2 id="log-title">Log pembacaan</h2><span>{rows.length} pembacaan</span></div>
           <div className="log-toolbar">
-            <label>Dari <input type="date" value={filterFrom} onChange={event => setFilterFrom(event.target.value)} /></label>
-            <label>Sampai <input type="date" value={filterTo} onChange={event => setFilterTo(event.target.value)} /></label>
+            <label>Dari <input type="datetime-local" step="1" value={filterFrom} onChange={event => setFilterFrom(event.target.value)} /></label>
+            <label>Sampai <input type="datetime-local" step="1" value={filterTo} onChange={event => setFilterTo(event.target.value)} /></label>
             {(filterFrom || filterTo) && <button type="button" onClick={() => { setFilterFrom(''); setFilterTo(''); }}>Reset filter</button>}
             <button type="button" disabled={!selected.size} onClick={() => deleteRows([...selected])}>Hapus terpilih ({selected.size})</button>
+            <button type="button" disabled={!rows.length} onClick={() => { if (confirm(`Hapus semua ${rows.length} pembacaan yang tampil?`)) deleteRows(rows.map(row => row.id)); }}>Hapus semua ({rows.length})</button>
             {logStatus && <span className="control-result" role="status">{logStatus}</span>}
           </div>
           <div className="table-wrap" tabIndex={0} role="region" aria-label="Riwayat pembacaan sensor">
