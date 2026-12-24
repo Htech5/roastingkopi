@@ -14,7 +14,7 @@ let runCommandQueue = Promise.resolve();
 let stopSentAt = 0;
 
 // Batas suhu sama dengan MAX_TARGET_C di firmware.
-const MAX_TARGET = 250;
+const MAX_TARGET = 240;
 
 // Nama mode di firmware (telemetri) -> nama mode di Firebase control.
 const ROAST_MODES = ['warmup', 'light', 'medium', 'dark', 'autotune', 'custom'];
@@ -187,8 +187,13 @@ export async function GET() {
       adsVoltage: adsValid && Number.isFinite(data.ads1115.voltage) ? data.ads1115.voltage : null,
       adsRaw: adsValid && Number.isFinite(data.ads1115.raw) ? data.ads1115.raw : null,
     };
-    // Simpan ke Neon untuk riwayat tabel/grafik; jangan sampai gagal simpan menggagalkan telemetri live.
-    if (Number.isFinite(reading.beanTemp) || Number.isFinite(reading.drumTemp)) {
+    // Simpan ke Neon hanya saat alat benar-benar jalan (bukan STOP / HOMING / READY).
+    // Gagal simpan tidak boleh menggagalkan telemetri live.
+    const running =
+      data.system?.state === 'nyala' &&
+      data.system?.homing !== true &&
+      data.system?.mode !== 'HOMING';
+    if (running && (Number.isFinite(reading.beanTemp) || Number.isFinite(reading.drumTemp))) {
       insertReading(reading).catch(() => {});
     }
     return reply({
